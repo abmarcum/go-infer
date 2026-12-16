@@ -293,6 +293,9 @@ func DequantizeQ6_K(data []byte, numElements int) []float32 {
 // DotVecQ4_0 performs a direct dot product between activation vector x (F32) and quantized weights Q4_0
 func DotVecQ4_0(x []float32, rawBlocks []byte, numElements int) float32 {
 	numBlocks := numElements / 32
+	if numBlocks <= 0 || len(rawBlocks) < numBlocks*18 || len(x) < numBlocks*32 {
+		return 0
+	}
 	var total float32
 
 	blockPtr := (*BlockQ4_0)(unsafe.Pointer(&rawBlocks[0]))
@@ -319,6 +322,9 @@ func DotVecQ4_0(x []float32, rawBlocks []byte, numElements int) float32 {
 // DotVecQ8_0 performs a direct dot product between activation vector x (F32) and quantized weights Q8_0
 func DotVecQ8_0(x []float32, rawBlocks []byte, numElements int) float32 {
 	numBlocks := numElements / 32
+	if numBlocks <= 0 || len(rawBlocks) < numBlocks*34 || len(x) < numBlocks*32 {
+		return 0
+	}
 	var total float32
 
 	blockPtr := (*BlockQ8_0)(unsafe.Pointer(&rawBlocks[0]))
@@ -520,28 +526,169 @@ func QuantizeQ4_0(src []float32) []byte {
 	return out
 }
 
-// DotVecQ2_K performs dot product for Q2_K block
+// DotVecQ2_K performs a fused zero-allocation dot product for Q2_K blocks.
 func DotVecQ2_K(x []float32, rawBlocks []byte, numElements int) float32 {
-	deq := DequantizeQ2_K(rawBlocks, numElements)
-	return DotVecF32(x, deq)
+	numBlocks := numElements / 256
+	if numBlocks <= 0 || len(x) < numBlocks*256 {
+		return 0
+	}
+	var total float32
+	offset := 0
+	xIdx := 0
+
+	for i := 0; i < numBlocks && offset+84 <= len(rawBlocks); i++ {
+		scales := rawBlocks[offset : offset+16]
+		qs := rawBlocks[offset+16 : offset+80]
+		d := FP16ToFP32(binary.LittleEndian.Uint16(rawBlocks[offset+80:]))
+		dmin := FP16ToFP32(binary.LittleEndian.Uint16(rawBlocks[offset+82:]))
+		offset += 84
+
+		for sb := 0; sb < 16; sb++ {
+			sc := float32(scales[sb]&0x0F) * d
+			m := float32(scales[sb]>>4) * dmin
+			var sumQ, sumX float32
+			base := sb * 16
+			for j := 0; j < 16; j++ {
+				idx := base + j
+				q := float32((qs[idx>>2] >> ((idx & 3) * 2)) & 3)
+				xv := x[xIdx+idx]
+				sumQ += q * xv
+				sumX += xv
+			}
+			total += sc*sumQ - m*sumX
+		}
+		xIdx += 256
+	}
+	return total
 }
 
-// DotVecQ3_K performs dot product for Q3_K block
+// DotVecQ3_K performs a fused zero-allocation dot product for Q3_K blocks.
 func DotVecQ3_K(x []float32, rawBlocks []byte, numElements int) float32 {
-	deq := DequantizeQ3_K(rawBlocks, numElements)
-	return DotVecF32(x, deq)
+	numBlocks := numElements / 256
+	if numBlocks <= 0 || len(x) < numBlocks*256 {
+		return 0
+	}
+	var total float32
+	offset := 0
+	xIdx := 0
+
+	for i := 0; i < numBlocks && offset+110 <= len(rawBlocks); i++ {
+		hmask := rawBlocks[offset : offset+32]
+		qs := rawBlocks[offset+32 : offset+96]
+		scales := rawBlocks[offset+96 : offset+108]
+		d := FP16ToFP32(binary.LittleEndian.Uint16(rawBlocks[offset+108:]))
+		offset += 110
+
+		for sb := 0; sb < 16; sb++ {
+			sc := float32(int8(scales[sb%12])) * d
+			var subSum float32
+			base := sb * 16
+			for j := 0; j < 16; j++ {
+				idx := base + j
+				low2 := (qs[idx>>2] >> ((idx & 3) * 2)) & 3
+				high1 := (hmask[idx>>3] >> (idx & 7)) & 1
+				q := int(low2) | (int(high1) << 2) - 4
+				subSum += float32(q) * x[xIdx+idx]
+			}
+			total += subSum * sc
+		}
+		xIdx += 256
+	}
+	return total
 }
 
-// DotVecQ4_K performs a dot product for Q4_K block
+// DotVecQ4_K performs a fused zero-allocation dot product for Q4_K blocks.
 func DotVecQ4_K(x []float32, rawBlocks []byte, numElements int) float32 {
-	deq := DequantizeQ4_K(rawBlocks, numElements)
-	return DotVecF32(x, deq)
+	numBlocks := numElements / 256
+	if numBlocks <= 0 || len(x) < numBlocks*256 {
+		return 0
+	}
+	var total float32
+	offset := 0
+	xIdx := 0
+
+	for i := 0; i < numBlocks && offset+144 <= len(rawBlocks); i++ {
+		d := FP16ToFP32(binary.LittleEndian.Uint16(rawBlocks[offset:]))
+		dmin := FP16ToFP32(binary.LittleEndian.Uint16(rawBlocks[offset+2:]))
+		scales := rawBlocks[offset+4 : offset+16]
+		qs := rawBlocks[offset+16 : offset+144]
+		offset += 144
+
+		for c := 0; c < 4; c++ {
+			is := c * 2
+			var d1, m1, d2, m2 float32
+			if is < 4 {
+				d1 = float32(scales[is]&63) * d
+				m1 = float32(scales[is+4]&63) * dmin
+				d2 = float32(scales[is+1]&63) * d
+				m2 = float32(scales[is+5]&63) * dmin
+			} else {
+				d1 = float32((scales[is+4]&0xF)|((scales[is-4]>>6)<<4)) * d
+				m1 = float32((scales[is+4]>>4)|((scales[is]>>6)<<4)) * dmin
+				d2 = float32((scales[is+5]&0xF)|((scales[is-3]>>6)<<4)) * d
+				m2 = float32((scales[is+5]>>4)|((scales[is+1]>>6)<<4)) * dmin
+			}
+
+			qChunk := qs[c*32 : (c+1)*32]
+			xSub := x[xIdx+c*64 : xIdx+c*64+64]
+			var sumQ1, sumX1, sumQ2, sumX2 float32
+			for l := 0; l < 32; l++ {
+				b := qChunk[l]
+				x0 := xSub[l]
+				x1 := xSub[l+32]
+				sumQ1 += float32(b&0x0F) * x0
+				sumX1 += x0
+				sumQ2 += float32(b>>4) * x1
+				sumX2 += x1
+			}
+			total += d1*sumQ1 - m1*sumX1 + d2*sumQ2 - m2*sumX2
+		}
+		xIdx += 256
+	}
+	return total
 }
 
-// DotVecQ6_K performs a dot product for Q6_K block
+// DotVecQ6_K performs a fused zero-allocation dot product for Q6_K blocks.
 func DotVecQ6_K(x []float32, rawBlocks []byte, numElements int) float32 {
-	deq := DequantizeQ6_K(rawBlocks, numElements)
-	return DotVecF32(x, deq)
+	numBlocks := numElements / 256
+	if numBlocks <= 0 || len(x) < numBlocks*256 {
+		return 0
+	}
+	var total float32
+	offset := 0
+	xIdx := 0
+
+	for i := 0; i < numBlocks && offset+210 <= len(rawBlocks); i++ {
+		ql := rawBlocks[offset : offset+128]
+		qh := rawBlocks[offset+128 : offset+192]
+		scales := rawBlocks[offset+192 : offset+208]
+		d := FP16ToFP32(binary.LittleEndian.Uint16(rawBlocks[offset+208:]))
+		offset += 210
+
+		var blockSum float32
+		for n := 0; n < 2; n++ {
+			qlSub := ql[n*64:]
+			qhSub := qh[n*32:]
+			scSub := scales[n*8:]
+			xSub := x[xIdx+n*128 : xIdx+n*128+128]
+
+			for l := 0; l < 32; l++ {
+				is := l >> 4
+				q1 := int((qlSub[l]&0x0F)|(((qhSub[l]>>0)&3)<<4)) - 32
+				q2 := int((qlSub[l+32]&0x0F)|(((qhSub[l]>>2)&3)<<4)) - 32
+				q3 := int(((qlSub[l]>>4)&0x0F)|(((qhSub[l]>>4)&3)<<4)) - 32
+				q4 := int(((qlSub[l+32]>>4)&0x0F)|(((qhSub[l]>>6)&3)<<4)) - 32
+
+				blockSum += float32(int8(scSub[is+0]))*float32(q1)*xSub[l+0] +
+					float32(int8(scSub[is+2]))*float32(q2)*xSub[l+32] +
+					float32(int8(scSub[is+4]))*float32(q3)*xSub[l+64] +
+					float32(int8(scSub[is+6]))*float32(q4)*xSub[l+96]
+			}
+		}
+		total += d * blockSum
+		xIdx += 256
+	}
+	return total
 }
 
 // DotVecF32 computes vector dot product of two float32 slices

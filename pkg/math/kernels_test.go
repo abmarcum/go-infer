@@ -43,6 +43,18 @@ func TestApplyRoPE(t *testing.T) {
 	if vec[0] != 1.0 || vec[1] != 0.0 || vec[2] != 0.0 || vec[3] != 1.0 {
 		t.Errorf("RoPE at pos 0 changed values: %v", vec)
 	}
+
+	// Verify RoPETable matches ApplyRoPE across non-zero positions
+	rt := NewRoPETable(16, 4, 10000.0)
+	vRef := []float32{0.5, -1.25, 2.0, 0.75}
+	vTbl := append([]float32{}, vRef...)
+	ApplyRoPE(vRef, 7, 4, 10000.0)
+	rt.Apply(vTbl, 7)
+	for i := range vRef {
+		if math.Abs(float64(vRef[i]-vTbl[i])) > 1e-6 {
+			t.Errorf("RoPETable mismatch at %d: got %f, want %f", i, vTbl[i], vRef[i])
+		}
+	}
 }
 
 func TestSwiGLU(t *testing.T) {

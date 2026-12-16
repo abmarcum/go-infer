@@ -23,6 +23,10 @@ type Engine struct {
 	GEMV               *math.GEMVEngine
 	Arena              *MemoryArena
 	Weights            *Weights
+	RoPE               *math.RoPETable
+	LayerWeights       []LayerWeightsCache
+	OutputNormW        []float32
+	OutputWeight       ResolvedTensor
 	MetalLayers              []metal.LayerWeights
 	PreallocatedLayers       *metal.PreallocatedLayers
 	MetalQwen35Layers        []metal.Qwen35LayerWeights
@@ -337,6 +341,31 @@ func LoadModel(filePath string, numThreads int) (*Engine, error) {
 
 	preallocatedLayers := metal.NewPreallocatedLayers(metalLayers)
 
+	var ropeTable *math.RoPETable
+	var layerWeights []LayerWeightsCache
+	if arch != "qwen35" {
+		ropeTable = math.NewRoPETable(cfg.SeqLen, cfg.HeadDim(), cfg.RopeTheta)
+		layerWeights = make([]LayerWeightsCache, numLayers)
+		for l := 0; l < numLayers; l++ {
+			layerWeights[l] = LayerWeightsCache{
+				AttnNorm: weights.Get1DWeight(fmt.Sprintf("blk.%d.attn_norm.weight", l), cfg.Dim),
+				FFNNorm:  weights.Get1DWeight(fmt.Sprintf("blk.%d.ffn_norm.weight", l), cfg.Dim),
+				BQ:       weights.Get1DBias(fmt.Sprintf("blk.%d.attn_q.bias", l)),
+				BK:       weights.Get1DBias(fmt.Sprintf("blk.%d.attn_k.bias", l)),
+				BV:       weights.Get1DBias(fmt.Sprintf("blk.%d.attn_v.bias", l)),
+				WQ:       weights.ResolveTensor(fmt.Sprintf("blk.%d.attn_q.weight", l)),
+				WK:       weights.ResolveTensor(fmt.Sprintf("blk.%d.attn_k.weight", l)),
+				WV:       weights.ResolveTensor(fmt.Sprintf("blk.%d.attn_v.weight", l)),
+				WO:       weights.ResolveTensor(fmt.Sprintf("blk.%d.attn_output.weight", l)),
+				FFNGate:  weights.ResolveTensor(fmt.Sprintf("blk.%d.ffn_gate.weight", l)),
+				FFNUp:    weights.ResolveTensor(fmt.Sprintf("blk.%d.ffn_up.weight", l)),
+				FFNDown:  weights.ResolveTensor(fmt.Sprintf("blk.%d.ffn_down.weight", l)),
+			}
+		}
+	}
+	outNormW := weights.Get1DWeight("output_norm.weight", cfg.Dim)
+	outWeight := weights.ResolveTensor("output.weight")
+
 	return &Engine{
 		Config:                   cfg,
 		Reader:                   reader,
@@ -344,6 +373,10 @@ func LoadModel(filePath string, numThreads int) (*Engine, error) {
 		GEMV:                     gemv,
 		Arena:                    arena,
 		Weights:                  weights,
+		RoPE:                     ropeTable,
+		LayerWeights:             layerWeights,
+		OutputNormW:              outNormW,
+		OutputWeight:             outWeight,
 		MetalLayers:              metalLayers,
 		PreallocatedLayers:       preallocatedLayers,
 		MetalQwen35Layers:        qwen35Layers,

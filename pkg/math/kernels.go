@@ -18,6 +18,69 @@ func RMSNorm(out, x, weight []float32, eps float32) {
 	}
 }
 
+// RoPETable stores precomputed cos/sin rotation values for [0, MaxSeq) positions.
+type RoPETable struct {
+	MaxSeq  int
+	HeadDim int
+	HalfDim int
+	Theta   float32
+	Cos     []float32
+	Sin     []float32
+}
+
+// NewRoPETable precomputes rotary position embedding cos/sin tables for fast O(1) lookup.
+func NewRoPETable(maxSeq, headDim int, theta float32) *RoPETable {
+	if maxSeq <= 0 || headDim <= 0 {
+		return nil
+	}
+	half := headDim / 2
+	invFreq := make([]float64, half)
+	for i := 0; i < half; i++ {
+		invFreq[i] = 1.0 / math.Pow(float64(theta), float64(2*i)/float64(headDim))
+	}
+	cosTbl := make([]float32, maxSeq*half)
+	sinTbl := make([]float32, maxSeq*half)
+	for pos := 0; pos < maxSeq; pos++ {
+		base := pos * half
+		p := float64(pos)
+		for i := 0; i < half; i++ {
+			angle := p * invFreq[i]
+			cosTbl[base+i] = float32(math.Cos(angle))
+			sinTbl[base+i] = float32(math.Sin(angle))
+		}
+	}
+	return &RoPETable{
+		MaxSeq:  maxSeq,
+		HeadDim: headDim,
+		HalfDim: half,
+		Theta:   theta,
+		Cos:     cosTbl,
+		Sin:     sinTbl,
+	}
+}
+
+// Apply applies precomputed RoPE to vec at position pos (falls back to dynamic computation if out of table range).
+func (rt *RoPETable) Apply(vec []float32, pos int) {
+	if rt == nil || pos < 0 || pos >= rt.MaxSeq {
+		if rt != nil {
+			ApplyRoPE(vec, pos, rt.HeadDim, rt.Theta)
+		}
+		return
+	}
+	half := rt.HalfDim
+	base := pos * half
+	cosRow := rt.Cos[base : base+half]
+	sinRow := rt.Sin[base : base+half]
+	for i := 0; i < half; i++ {
+		v0 := vec[i]
+		v1 := vec[i+half]
+		c := cosRow[i]
+		s := sinRow[i]
+		vec[i] = v0*c - v1*s
+		vec[i+half] = v0*s + v1*c
+	}
+}
+
 // ApplyRoPE applies Rotary Position Embeddings to a vector slice (headDim elements)
 func ApplyRoPE(vec []float32, pos, headDim int, theta float32) {
 	half := headDim / 2

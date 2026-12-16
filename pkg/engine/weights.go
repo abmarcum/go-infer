@@ -76,20 +76,45 @@ func NewWeights(reader *gguf.Reader) (*Weights, error) {
 	}, nil
 }
 
+// ResolvedTensor holds pre-resolved tensor metadata and raw/GPU pointers to avoid per-token map lookups.
+type ResolvedTensor struct {
+	Name   string
+	Raw    []byte
+	F32    []float32
+	GPUBuf unsafe.Pointer
+	Type   uint32
+	Valid  bool
+}
+
+// LayerWeightsCache holds pre-resolved tensor references for a standard transformer layer.
+type LayerWeightsCache struct {
+	AttnNorm []float32
+	FFNNorm  []float32
+	BQ       []float32
+	BK       []float32
+	BV       []float32
+	WQ       ResolvedTensor
+	WK       ResolvedTensor
+	WV       ResolvedTensor
+	WO       ResolvedTensor
+	FFNGate  ResolvedTensor
+	FFNUp    ResolvedTensor
+	FFNDown  ResolvedTensor
+}
+
+var tensorNameAliases = map[string][]string{
+	"output_norm.weight": {"norm.weight", "model.norm.weight", "output.norm.weight"},
+	"output.weight":      {"token_embd.weight", "model.embed_tokens.weight"},
+	"token_embd.weight":  {"model.embed_tokens.weight", "tok_embeddings.weight", "embd.weight"},
+}
+
 // ResolveTensorName checks for common GGUF naming variations.
 func (w *Weights) ResolveTensorName(name string) (string, bool) {
 	if _, ok := w.Meta[name]; ok {
 		return name, true
 	}
 
-	// Alias mappings for output_norm and token_embd
-	aliases := map[string][]string{
-		"output_norm.weight": {"norm.weight", "model.norm.weight", "output.norm.weight"},
-		"output.weight":      {"token_embd.weight", "model.embed_tokens.weight"},
-		"token_embd.weight":  {"model.embed_tokens.weight", "tok_embeddings.weight", "embd.weight"},
-	}
-
-	if candidates, ok := aliases[name]; ok {
+	if candidates, ok := tensorNameAliases[name]; ok {
 		for _, cand := range candidates {
 			if _, ok := w.Meta[cand]; ok {
 				return cand, true
@@ -98,6 +123,70 @@ func (w *Weights) ResolveTensorName(name string) (string, bool) {
 	}
 
 	return name, false
+}
+
+// ResolveTensor returns a pre-resolved tensor descriptor for fast zero-lookup MatMul dispatch.
+func (w *Weights) ResolveTensor(name string) ResolvedTensor {
+	resolved, ok := w.ResolveTensorName(name)
+	if !ok {
+		return ResolvedTensor{}
+	}
+	info, ok := w.Meta[resolved]
+	if !ok {
+		return ResolvedTensor{}
+	}
+	return ResolvedTensor{
+		Name:   resolved,
+		Raw:    w.RawWeights[resolved],
+		F32:    w.F32Weights[resolved],
+		GPUBuf: w.GPUBufs[resolved],
+		Type:   info.Type,
+		Valid:  true,
+	}
+}
+
+// MatMulResolved executes y = W * x using a pre-resolved tensor descriptor (zero fmt.Sprintf or map lookups).
+func (w *Weights) MatMulResolved(gemv *math.GEMVEngine, y, x []float32, t *ResolvedTensor, rows, cols int) {
+	if t == nil || !t.Valid {
+		return
+	}
+	if metal.IsAvailable() {
+		if t.GPUBuf != nil {
+			if err := metal.MatMulBuf(int(t.Type), y, x, t.GPUBuf, rows, cols); err == nil {
+				return
+			}
+		}
+	}
+	switch t.Type {
+	case gguf.GGMLTypeQ4_0:
+		gemv.MatMulQ4_0(y, x, t.Raw, rows, cols)
+	case gguf.GGMLTypeQ8_0:
+		gemv.MatMulQ8_0(y, x, t.Raw, rows, cols)
+	case gguf.GGMLTypeQ4_K:
+		gemv.MatMulQ4_K(y, x, t.Raw, rows, cols)
+	case gguf.GGMLTypeQ6_K:
+		gemv.MatMulQ6_K(y, x, t.Raw, rows, cols)
+	case gguf.GGMLTypeQ2_K:
+		gemv.MatMulQ2_K(y, x, t.Raw, rows, cols)
+	case gguf.GGMLTypeQ3_K:
+		gemv.MatMulQ3_K(y, x, t.Raw, rows, cols)
+	case gguf.GGMLTypeF16:
+		gemv.MatMulF16(y, x, t.Raw, rows, cols)
+	case gguf.GGMLTypeBF16:
+		gemv.MatMulBF16(y, x, t.Raw, rows, cols)
+	case gguf.GGMLTypeF32:
+		if t.F32 == nil {
+			t.F32 = quant.DequantizeF32(t.Raw, rows*cols)
+			w.F32Weights[t.Name] = t.F32
+		}
+		gemv.MatMulF32(y, x, t.F32, rows, cols)
+	default:
+		if t.F32 == nil {
+			t.F32 = quant.DequantizeF32(t.Raw, rows*cols)
+			w.F32Weights[t.Name] = t.F32
+		}
+		gemv.MatMulF32(y, x, t.F32, rows, cols)
+	}
 }
 
 // Get1DWeight returns 1D weight tensor or a fallback slice of 1.0s if missing.

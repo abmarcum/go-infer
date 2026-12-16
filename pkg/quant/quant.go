@@ -750,45 +750,117 @@ func DotVecQ6_K(x []float32, rawBlocks []byte, numElements int) float32 {
 	return total
 }
 
-// DotVecF32 computes vector dot product of two float32 slices
+// DotVecF32 computes vector dot product of two float32 slices using 4 independent accumulators for FMA pipelining.
 func DotVecF32(x, w []float32) float32 {
 	n := len(x)
-	var sum float32
+	if len(w) < n {
+		n = len(w)
+	}
+	if n == 0 {
+		return 0
+	}
+	_ = x[n-1]
+	_ = w[n-1]
+	var s0, s1, s2, s3 float32
 	i := 0
 	for ; i <= n-8; i += 8 {
-		sum += x[i]*w[i] +
-			x[i+1]*w[i+1] +
-			x[i+2]*w[i+2] +
-			x[i+3]*w[i+3] +
-			x[i+4]*w[i+4] +
-			x[i+5]*w[i+5] +
-			x[i+6]*w[i+6] +
-			x[i+7]*w[i+7]
+		s0 += x[i]*w[i] + x[i+4]*w[i+4]
+		s1 += x[i+1]*w[i+1] + x[i+5]*w[i+5]
+		s2 += x[i+2]*w[i+2] + x[i+6]*w[i+6]
+		s3 += x[i+3]*w[i+3] + x[i+7]*w[i+7]
 	}
+	sum := (s0 + s1) + (s2 + s3)
 	for ; i < n; i++ {
 		sum += x[i] * w[i]
 	}
 	return sum
 }
 
-// DotVecF16 computes dot product between F32 vector x and raw FP16 weights
+// AxpyF32 computes dst[i] += scale * src[i] using 8x unrolling and bounds-check elimination.
+func AxpyF32(dst, src []float32, scale float32) {
+	n := len(dst)
+	if len(src) < n {
+		n = len(src)
+	}
+	if n == 0 || scale == 0 {
+		return
+	}
+	_ = dst[n-1]
+	_ = src[n-1]
+	i := 0
+	for ; i <= n-8; i += 8 {
+		dst[i] += scale * src[i]
+		dst[i+1] += scale * src[i+1]
+		dst[i+2] += scale * src[i+2]
+		dst[i+3] += scale * src[i+3]
+		dst[i+4] += scale * src[i+4]
+		dst[i+5] += scale * src[i+5]
+		dst[i+6] += scale * src[i+6]
+		dst[i+7] += scale * src[i+7]
+	}
+	for ; i < n; i++ {
+		dst[i] += scale * src[i]
+	}
+}
+
+// DotVecF16 computes dot product between F32 vector x and raw FP16 weights with hoisted bounds checks and 4x unrolling.
 func DotVecF16(x []float32, rawF16 []byte, numElements int) float32 {
-	var sum float32
-	for i := 0; i < numElements && i*2+1 < len(rawF16); i++ {
-		h := binary.LittleEndian.Uint16(rawF16[i*2:])
-		w := FP16ToFP32(h)
-		sum += x[i] * w
+	n := numElements
+	if len(x) < n {
+		n = len(x)
+	}
+	if maxN := len(rawF16) / 2; maxN < n {
+		n = maxN
+	}
+	if n <= 0 {
+		return 0
+	}
+	_ = x[n-1]
+	_ = rawF16[n*2-1]
+	var s0, s1, s2, s3 float32
+	i := 0
+	for ; i <= n-4; i += 4 {
+		b := i * 2
+		s0 += x[i] * FP16ToFP32(uint16(rawF16[b])|uint16(rawF16[b+1])<<8)
+		s1 += x[i+1] * FP16ToFP32(uint16(rawF16[b+2])|uint16(rawF16[b+3])<<8)
+		s2 += x[i+2] * FP16ToFP32(uint16(rawF16[b+4])|uint16(rawF16[b+5])<<8)
+		s3 += x[i+3] * FP16ToFP32(uint16(rawF16[b+6])|uint16(rawF16[b+7])<<8)
+	}
+	sum := (s0 + s1) + (s2 + s3)
+	for ; i < n; i++ {
+		b := i * 2
+		sum += x[i] * FP16ToFP32(uint16(rawF16[b])|uint16(rawF16[b+1])<<8)
 	}
 	return sum
 }
 
-// DotVecBF16 computes dot product between F32 vector x and raw BF16 weights
+// DotVecBF16 computes dot product between F32 vector x and raw BF16 weights with hoisted bounds checks and 4x unrolling.
 func DotVecBF16(x []float32, rawBF16 []byte, numElements int) float32 {
-	var sum float32
-	for i := 0; i < numElements && i*2+1 < len(rawBF16); i++ {
-		h := binary.LittleEndian.Uint16(rawBF16[i*2:])
-		w := BF16ToFP32(h)
-		sum += x[i] * w
+	n := numElements
+	if len(x) < n {
+		n = len(x)
+	}
+	if maxN := len(rawBF16) / 2; maxN < n {
+		n = maxN
+	}
+	if n <= 0 {
+		return 0
+	}
+	_ = x[n-1]
+	_ = rawBF16[n*2-1]
+	var s0, s1, s2, s3 float32
+	i := 0
+	for ; i <= n-4; i += 4 {
+		b := i * 2
+		s0 += x[i] * BF16ToFP32(uint16(rawBF16[b])|uint16(rawBF16[b+1])<<8)
+		s1 += x[i+1] * BF16ToFP32(uint16(rawBF16[b+2])|uint16(rawBF16[b+3])<<8)
+		s2 += x[i+2] * BF16ToFP32(uint16(rawBF16[b+4])|uint16(rawBF16[b+5])<<8)
+		s3 += x[i+3] * BF16ToFP32(uint16(rawBF16[b+6])|uint16(rawBF16[b+7])<<8)
+	}
+	sum := (s0 + s1) + (s2 + s3)
+	for ; i < n; i++ {
+		b := i * 2
+		sum += x[i] * BF16ToFP32(uint16(rawBF16[b])|uint16(rawBF16[b+1])<<8)
 	}
 	return sum
 }

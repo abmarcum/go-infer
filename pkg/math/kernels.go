@@ -7,13 +7,31 @@ import (
 // RMSNorm computes Root Mean Square Layer Normalization:
 // out[i] = (x[i] / sqrt(mean(x^2) + eps)) * weight[i]
 func RMSNorm(out, x, weight []float32, eps float32) {
-	var sum float32
-	for _, v := range x {
+	n := len(x)
+	if n == 0 || len(out) < n || len(weight) < n {
+		return
+	}
+	_ = x[n-1]
+	_ = out[n-1]
+	_ = weight[n-1]
+
+	var s0, s1, s2, s3 float32
+	i := 0
+	for ; i <= n-4; i += 4 {
+		v0, v1, v2, v3 := x[i], x[i+1], x[i+2], x[i+3]
+		s0 += v0 * v0
+		s1 += v1 * v1
+		s2 += v2 * v2
+		s3 += v3 * v3
+	}
+	sum := (s0 + s1) + (s2 + s3)
+	for ; i < n; i++ {
+		v := x[i]
 		sum += v * v
 	}
-	mean := sum / float32(len(x))
+	mean := sum / float32(n)
 	scale := float32(1.0 / math.Sqrt(float64(mean+eps)))
-	for i := range out {
+	for i := 0; i < n; i++ {
 		out[i] = x[i] * scale * weight[i]
 	}
 }

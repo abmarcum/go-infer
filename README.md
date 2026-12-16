@@ -40,29 +40,33 @@ It combines native **Apple Metal GPU acceleration** (`simdgroup_half8x8` tensor-
 
 ## 📊 Performance Benchmarks vs. Ollama (Apple M1 Max 64 GB)
 
-Measured locally on an Apple M1 Max (64 GB unified memory, 400 GB/s), greedy decoding (`temp=0`), warm server, comparing `go-infer` against Ollama `0.40.22`:
+Measured locally on an Apple M1 Max (64 GB unified memory, 400 GB/s) over identical `/api/generate` HTTP requests (`raw: true`, `stream: false`, `temperature: 0.0`, `repeat_penalty: 1.0`, warm server, identical token counts), comparing `go-infer` against Ollama `0.40.22`:
 
-### `qwen4:latest` (57.2B MoE, `NVFP4` / `MXFP8` / `BF16`)
-
-| Workload | `go-infer` (Metal) | Ollama (`0.40.22`) | Comparison |
-| :--- | ---: | ---: | :--- |
-| **Cold Model Load** | **0.77 s** | 11.01 s | **14.3× faster** |
-| **Short Prompt Prefill** (`19` / `34` tok) | **96.45 tok/s** (`0.197 s`) | 71.26 tok/s (`0.477 s`) | **+35.3% faster** |
-| **Short Decode** (`64` / `51` gen tok) | **39.43 tok/s** | 23.00 tok/s | **+71.4% faster** |
-| **Medium Prompt Prefill** (`33` / `41` tok) | **104.43 tok/s** (`0.316 s`) | 152.43 tok/s (`0.269 s`) | +47 ms latency |
-| **Medium Decode** (`128` gen tok) | **38.20 tok/s** | 28.30 tok/s | **+35.0% faster** |
-| **Medium End-to-End** (`128` gen tok) | **3.67 s** | 4.81 s | **23.7% faster total** |
-| **Long Prompt** (`259` prompt / `32` gen) | **109.84 tok/s** / **37.83 tok/s** | — | — |
-
-### `qwen3.8:27b` (`qwen35` GGUF `Q4_K_M`, 16.8 GB)
+### `qwen4:latest` (57.2B MoE, `NVFP4` / `MXFP8` / `BF16`, 36 GB)
 
 | Workload | `go-infer` (Metal) | Ollama (`0.40.22`) | Comparison |
 | :--- | ---: | ---: | :--- |
-| **Cold Model Load** | **0.52 s** | 9.12 s | **17.5× faster** |
-| **Short Prefill** (`19` / `23` tok) | **24.1–32.4 tok/s** (`0.587–0.788 s`) | 39.67 tok/s (`0.580 s`) | ~Parity latency |
-| **Medium Prefill** (`33` / `30` tok) | **36.63 tok/s** (`0.901 s`) | 45.41 tok/s (`0.661 s`) | 80.7% of Ollama |
-| **Long Prefill** (`191` tok) | **67.18 tok/s** (`2.843 s`) | 45.41 tok/s | **+47.9% faster** |
-| **Decode** (`ctx = 10..220+`) | **15.79–16.43 tok/s** | 21.25–22.48 tok/s | 73–77% (flat across ctx) |
+| **Cold Model Load** | **0.62 s** | 7.25 s | **11.7× faster** |
+| **Short Prefill** (`11` tok) | **65.45 tok/s** (`0.168 s`) | 38.08 tok/s (`0.289 s`) | **+71.9% faster** |
+| **Short Decode** (`64` gen tok) | **37.38 tok/s** | 37.54 tok/s | **99.6% (parity)** |
+| **Short End-to-End** (`11` → `64` tok) | **1.88 s** | 2.00 s | **5.8% faster total** |
+| **Medium Prefill** (`32` tok) | **101.07 tok/s** (`0.317 s`) | 127.91 tok/s (`0.250 s`) | 79.0% (+66 ms) |
+| **Medium Decode** (`128` gen tok) | **35.25 tok/s** | 34.04 tok/s | **+3.5% faster** |
+| **Medium End-to-End** (`32` → `128` tok) | **3.95 s** | 4.02 s | **1.7% faster total** |
+| **Long Prefill** (`194` tok) | **106.91 tok/s** (`1.815 s`) | 317.83 tok/s (`0.610 s`) | 33.6% |
+| **Long Decode** (`64` gen tok) | **34.60 tok/s** | 27.55 tok/s | **+25.6% faster** |
+
+### `qwen3.8:27b` (`qwen35` GGUF `Q4_K_M`, 17 GB)
+
+| Workload | `go-infer` (Metal) | Ollama (`0.40.22`) | Comparison |
+| :--- | ---: | ---: | :--- |
+| **Cold Model Load** | **0.34 s** | 8.40 s | **24.9× faster** |
+| **Short Prefill** (`11` tok) | **17.56 tok/s** (`0.626 s`) | 40.73 tok/s (`0.270 s`) | 43.1% |
+| **Short Decode** (`43` gen tok) | **17.52 tok/s** | 18.35 tok/s | **95.5% (near parity)** |
+| **Medium Prefill** (`32` tok) | **40.50 tok/s** (`0.790 s`) | 66.74 tok/s (`0.479 s`) | 60.7% |
+| **Medium Decode** (`128` gen tok) | **16.91 tok/s** | 21.19 tok/s | 79.8% |
+| **Long Prefill** (`194` tok) | **69.51 tok/s** (`2.791 s`) | 119.90 tok/s (`1.618 s`) | 58.0% |
+| **Long Decode** (`64` gen tok) | **15.73 tok/s** | 26.99 tok/s | 58.3% |
 
 ---
 

@@ -33,6 +33,7 @@ type Server struct {
 
 	// Concurrency & Mutex synchronization
 	engineMutex sync.Mutex
+	semOnce     sync.Once
 	sem         chan struct{}
 
 	// Guardrails and Hybrid C-Core execution
@@ -289,9 +290,11 @@ func (s *Server) checkAuth(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func (s *Server) acquireSlot(w http.ResponseWriter) bool {
-	if s.sem == nil {
-		s.sem = make(chan struct{}, 32)
-	}
+	s.semOnce.Do(func() {
+		if s.sem == nil {
+			s.sem = make(chan struct{}, 32)
+		}
+	})
 	select {
 	case s.sem <- struct{}{}:
 		return true
@@ -412,7 +415,8 @@ func (s *Server) handleOpenAIEmbeddings(w http.ResponseWriter, r *http.Request) 
 	for idx, text := range inputs {
 		vec, numTokens, err := s.Engine.Embed(text)
 		if err != nil {
-			http.Error(w, fmt.Sprintf("embedding error: %v", err), http.StatusInternalServerError)
+			log.Printf("Embedding error: %v", err)
+			http.Error(w, "Internal embedding error", http.StatusInternalServerError)
 			return
 		}
 		totalPromptTokens += numTokens
@@ -921,7 +925,8 @@ func (s *Server) handleOpenAIChatCompletions(w http.ResponseWriter, r *http.Requ
 		if s.CoreGenerator != nil {
 			output, err := s.CoreGenerator(prompt)
 			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+				log.Printf("CoreGenerator error: %v", err)
+				http.Error(w, "Internal generation error", http.StatusInternalServerError)
 				return
 			}
 			if enforceGuardrails {
@@ -1056,7 +1061,8 @@ func (s *Server) handleOpenAIChatCompletions(w http.ResponseWriter, r *http.Requ
 	if numCandidates > 1 {
 		consensus, stats, err := s.Engine.GenerateConsensus(prompt, numCandidates, maxTokens, params, nil)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			log.Printf("Consensus generation error: %v", err)
+			http.Error(w, "Internal generation error", http.StatusInternalServerError)
 			return
 		}
 
@@ -1214,7 +1220,8 @@ func (s *Server) handleOpenAIChatCompletions(w http.ResponseWriter, r *http.Requ
 		return true
 	})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		log.Printf("Generation error: %v", err)
+		http.Error(w, "Internal generation error", http.StatusInternalServerError)
 		return
 	}
 
@@ -1487,13 +1494,14 @@ func (s *Server) handleGuardrailsGenerate(w http.ResponseWriter, r *http.Request
 	}
 
 	if err != nil {
+		log.Printf("Guardrails generation error: %v", err)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(guardrails.GenerationResponse{
-			Output:      fmt.Sprintf("Error: %v", err),
+			Output:      "Internal inference error",
 			LatencyMs:   time.Since(start).Milliseconds(),
 			Blocked:     true,
-			BlockReason: err.Error(),
+			BlockReason: "internal inference error",
 		})
 		return
 	}

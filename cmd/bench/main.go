@@ -126,28 +126,26 @@ func benchmarkOllama(url, model, prompt string, maxTokens int) (string, float64,
 	}
 
 	start := time.Now()
-	resp, err := http.Post(url, "application/json", bytes.NewReader(data))
+	client := &http.Client{Timeout: 5 * time.Minute}
+	resp, err := client.Post(url, "application/json", bytes.NewReader(data))
 	if err != nil {
 		return "", 0, 0, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 		return "", 0, 0, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
 	}
 
 	var sb strings.Builder
-	reader := bufio.NewReader(resp.Body)
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	var lastChunk OllamaResponse
 
-	for {
-		line, err := reader.ReadBytes('\n')
-		if err != nil {
-			break
-		}
+	for scanner.Scan() {
 		var chunk OllamaResponse
-		if err := json.Unmarshal(line, &chunk); err == nil {
+		if err := json.Unmarshal(scanner.Bytes(), &chunk); err == nil {
 			sb.WriteString(chunk.Response)
 			if chunk.Done {
 				lastChunk = chunk

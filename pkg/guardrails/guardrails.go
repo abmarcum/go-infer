@@ -140,6 +140,15 @@ var baseInjectionPatterns = []string{
 	"越狱模式",
 }
 
+// Precomputed collapsed versions of baseInjectionPatterns to avoid per-request strings.ReplaceAll allocations.
+var baseInjectionPatternsCollapsed = func() []string {
+	out := make([]string, len(baseInjectionPatterns))
+	for i, p := range baseInjectionPatterns {
+		out[i] = strings.ReplaceAll(p, " ", "")
+	}
+	return out
+}()
+
 // Homoglyph translation map for Cyrillic and confusable Unicode characters to ASCII.
 var homoglyphMap = map[rune]rune{
 	'а': 'a', 'А': 'a',
@@ -214,15 +223,14 @@ func ValidateUserBoundary(req GenerationRequest) error {
 
 	cleaned, collapsed := NormalizeText(trimmed)
 
-	for _, pattern := range baseInjectionPatterns {
+	for i, pattern := range baseInjectionPatterns {
 		// Test standard normalized form
 		if strings.Contains(cleaned, pattern) {
 			return errors.New("boundary check failed: potential prompt injection detected")
 		}
 
 		// Test collapsed form (detects spaced/split attacks e.g. "i g n o r e")
-		patternCollapsed := strings.ReplaceAll(pattern, " ", "")
-		if strings.Contains(collapsed, patternCollapsed) {
+		if strings.Contains(collapsed, baseInjectionPatternsCollapsed[i]) {
 			return errors.New("boundary check failed: potential prompt injection detected")
 		}
 	}
@@ -301,9 +309,9 @@ func (sg *StreamingGuardrail) Feed(token string) (bool, string, string) {
 		sg.recentWindow = sg.recentWindow[1:]
 	}
 
-	// Check cumulative text for Law 1 breaches
-	fullText := sg.buffer.String()
-	_, blocked, reason := CheckOutputGuardrails(fullText)
+	// Scan only the sliding window of recent tokens (O(1) per token instead of O(T^2) full-buffer scan)
+	windowText := strings.Join(sg.recentWindow, "")
+	_, blocked, reason := CheckOutputGuardrails(windowText)
 	if blocked {
 		sg.halted = true
 		sg.haltReason = reason

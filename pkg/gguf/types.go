@@ -1,5 +1,10 @@
 package gguf
 
+import (
+	"fmt"
+	"math"
+)
+
 const (
 	Magic = 0x46554747 // "GGUF" in Little Endian
 
@@ -60,14 +65,29 @@ type TensorInfo struct {
 	Offset     uint64
 }
 
-// NumElements returns total number of elements in the tensor
-func (t *TensorInfo) NumElements() int {
+// NumElementsChecked returns the total number of elements with integer overflow validation.
+func (t *TensorInfo) NumElementsChecked() (int, error) {
 	if len(t.Dimensions) == 0 {
-		return 0
+		return 0, nil
 	}
-	n := 1
+	var n uint64 = 1
 	for _, d := range t.Dimensions {
-		n *= int(d)
+		if d == 0 {
+			return 0, nil
+		}
+		if d > uint64(math.MaxInt) || n > uint64(math.MaxInt)/d {
+			return 0, fmt.Errorf("tensor %q dimensions overflow integer size", t.Name)
+		}
+		n *= d
+	}
+	return int(n), nil
+}
+
+// NumElements returns total number of elements in the tensor (0 on overflow).
+func (t *TensorInfo) NumElements() int {
+	n, err := t.NumElementsChecked()
+	if err != nil {
+		return 0
 	}
 	return n
 }

@@ -5,7 +5,18 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"os"
+)
+
+const (
+	maxGGUFKVCount     = 1_000_000
+	maxGGUFTensorCount = 1_000_000
+	maxGGUFTensorDims  = 8
+	maxGGUFStringLen   = 64 * 1024 * 1024 // 64 MiB
+	maxGGUFArrayLen    = 10_000_000
+	maxGGUFArrayDepth  = 16
+	maxGGUFAlignment   = 1 << 20 // 1 MiB
 )
 
 // Reader reads and navigates GGUF files.
@@ -69,78 +80,104 @@ func (r *Reader) GetTensorData(tensorName string) ([]byte, *TensorInfo, error) {
 		return nil, nil, fmt.Errorf("tensor not found: %s", tensorName)
 	}
 
+	if info.Offset > uint64(len(r.Data)) {
+		return nil, nil, fmt.Errorf("tensor %s offset %d exceeds file size %d", tensorName, info.Offset, len(r.Data))
+	}
 	startOffset := r.Header.DataOffset + int64(info.Offset)
-	if startOffset < 0 || startOffset >= int64(len(r.Data)) {
+	if startOffset < r.Header.DataOffset || startOffset < 0 || startOffset > int64(len(r.Data)) {
 		return nil, nil, fmt.Errorf("tensor %s offset %d out of bounds (file size %d)", tensorName, startOffset, len(r.Data))
 	}
 
-	byteSize := TensorByteSize(info.Type, info.NumElements())
-	endOffset := startOffset + int64(byteSize)
-	if endOffset > int64(len(r.Data)) {
-		return nil, nil, fmt.Errorf("tensor %s range [%d, %d] exceeds file size %d", tensorName, startOffset, endOffset, len(r.Data))
+	numElements, err := info.NumElementsChecked()
+	if err != nil {
+		return nil, nil, fmt.Errorf("tensor %s: %w", tensorName, err)
 	}
+	byteSize, err := tensorByteSizeChecked(info.Type, numElements)
+	if err != nil {
+		return nil, nil, fmt.Errorf("tensor %s: %w", tensorName, err)
+	}
+	if int64(byteSize) > int64(len(r.Data))-startOffset {
+		return nil, nil, fmt.Errorf("tensor %s range [%d, +%d] exceeds file size %d", tensorName, startOffset, byteSize, len(r.Data))
+	}
+	endOffset := startOffset + int64(byteSize)
 
 	return r.Data[startOffset:endOffset], &info, nil
 }
 
+func tensorByteSizeChecked(tType uint32, numElements int) (int, error) {
+	if numElements < 0 {
+		return 0, fmt.Errorf("negative element count: %d", numElements)
+	}
+	if numElements == 0 {
+		return 0, nil
+	}
+	// Block-based calculation helper with overflow check
+	calc := func(blockElems, blockBytes int) (int, error) {
+		n := uint64(numElements)
+		blocks := (n + uint64(blockElems) - 1) / uint64(blockElems)
+		if blocks > uint64(math.MaxInt)/uint64(blockBytes) {
+			return 0, fmt.Errorf("tensor byte size overflow for %d elements", numElements)
+		}
+		return int(blocks * uint64(blockBytes)), nil
+	}
+
+	switch tType {
+	case GGMLTypeF32, GGMLTypeI32:
+		return calc(1, 4)
+	case GGMLTypeF16, GGMLTypeBF16, GGMLTypeI16:
+		return calc(1, 2)
+	case GGMLTypeI8:
+		return numElements, nil
+	case GGMLTypeI64, GGMLTypeF64:
+		return calc(1, 8)
+	case GGMLTypeQ4_0, GGMLTypeIQ4_NL:
+		return calc(32, 18)
+	case GGMLTypeQ4_1:
+		return calc(32, 20)
+	case GGMLTypeQ5_0:
+		return calc(32, 22)
+	case GGMLTypeQ5_1:
+		return calc(32, 24)
+	case GGMLTypeQ8_0:
+		return calc(32, 34)
+	case GGMLTypeQ8_1:
+		return calc(32, 40)
+	case GGMLTypeQ2_K:
+		return calc(256, 84)
+	case GGMLTypeQ3_K, GGMLTypeIQ3_S:
+		return calc(256, 110)
+	case GGMLTypeQ4_K:
+		return calc(256, 144)
+	case GGMLTypeQ5_K:
+		return calc(256, 176)
+	case GGMLTypeQ6_K:
+		return calc(256, 210)
+	case GGMLTypeQ8_K:
+		return calc(256, 292)
+	case GGMLTypeIQ2_XXS:
+		return calc(256, 66)
+	case GGMLTypeIQ2_XS:
+		return calc(256, 74)
+	case GGMLTypeIQ3_XXS:
+		return calc(256, 98)
+	case GGMLTypeIQ1_S:
+		return calc(256, 48)
+	case GGMLTypeIQ2_S:
+		return calc(256, 82)
+	case GGMLTypeIQ4_XS:
+		return calc(256, 136)
+	default:
+		return calc(1, 4)
+	}
+}
+
 // TensorByteSize calculates the byte size of a tensor given its type and total number of elements.
 func TensorByteSize(tType uint32, numElements int) int {
-	switch tType {
-	case GGMLTypeF32:
-		return numElements * 4
-	case GGMLTypeF16, GGMLTypeBF16:
-		return numElements * 2
-	case GGMLTypeQ4_0:
-		return ((numElements + 31) / 32) * 18
-	case GGMLTypeQ4_1:
-		return ((numElements + 31) / 32) * 20
-	case GGMLTypeQ5_0:
-		return ((numElements + 31) / 32) * 22
-	case GGMLTypeQ5_1:
-		return ((numElements + 31) / 32) * 24
-	case GGMLTypeQ8_0:
-		return ((numElements + 31) / 32) * 34
-	case GGMLTypeQ8_1:
-		return ((numElements + 31) / 32) * 40
-	case GGMLTypeQ2_K:
-		return ((numElements + 255) / 256) * 84
-	case GGMLTypeQ3_K:
-		return ((numElements + 255) / 256) * 110
-	case GGMLTypeQ4_K:
-		return ((numElements + 255) / 256) * 144
-	case GGMLTypeQ5_K:
-		return ((numElements + 255) / 256) * 176
-	case GGMLTypeQ6_K:
-		return ((numElements + 255) / 256) * 210
-	case GGMLTypeQ8_K:
-		return ((numElements + 255) / 256) * 292
-	case GGMLTypeIQ2_XXS:
-		return ((numElements + 255) / 256) * 66
-	case GGMLTypeIQ2_XS:
-		return ((numElements + 255) / 256) * 74
-	case GGMLTypeIQ3_XXS:
-		return ((numElements + 255) / 256) * 98
-	case GGMLTypeIQ1_S:
-		return ((numElements + 255) / 256) * 48
-	case GGMLTypeIQ4_NL:
-		return ((numElements + 31) / 32) * 18
-	case GGMLTypeIQ3_S:
-		return ((numElements + 255) / 256) * 110
-	case GGMLTypeIQ2_S:
-		return ((numElements + 255) / 256) * 82
-	case GGMLTypeIQ4_XS:
-		return ((numElements + 255) / 256) * 136
-	case GGMLTypeI8:
-		return numElements
-	case GGMLTypeI16:
-		return numElements * 2
-	case GGMLTypeI32:
-		return numElements * 4
-	case GGMLTypeI64, GGMLTypeF64:
-		return numElements * 8
-	default:
-		return numElements * 4
+	sz, err := tensorByteSizeChecked(tType, numElements)
+	if err != nil {
+		return 0
 	}
+	return sz
 }
 
 func parseHeader(r *bytes.Reader) (*Header, error) {
@@ -167,6 +204,12 @@ func parseHeader(r *bytes.Reader) (*Header, error) {
 	if err := binary.Read(r, binary.LittleEndian, &kvCount); err != nil {
 		return nil, fmt.Errorf("read kv count: %w", err)
 	}
+	if kvCount > maxGGUFKVCount || kvCount > uint64(r.Len()) {
+		return nil, fmt.Errorf("invalid GGUF kv count: %d (remaining bytes %d)", kvCount, r.Len())
+	}
+	if tensorCount > maxGGUFTensorCount || tensorCount > uint64(r.Len()) {
+		return nil, fmt.Errorf("invalid GGUF tensor count: %d (remaining bytes %d)", tensorCount, r.Len())
+	}
 
 	metadata := make(map[string]interface{}, kvCount)
 	for i := uint64(0); i < kvCount; i++ {
@@ -178,7 +221,7 @@ func parseHeader(r *bytes.Reader) (*Header, error) {
 		if err := binary.Read(r, binary.LittleEndian, &valType); err != nil {
 			return nil, fmt.Errorf("read metadata valType for %s: %w", key, err)
 		}
-		val, err := readMetadataValue(r, valType)
+		val, err := readMetadataValue(r, valType, 0)
 		if err != nil {
 			return nil, fmt.Errorf("read metadata value for %s: %w", key, err)
 		}
@@ -194,6 +237,9 @@ func parseHeader(r *bytes.Reader) (*Header, error) {
 		var nDims uint32
 		if err := binary.Read(r, binary.LittleEndian, &nDims); err != nil {
 			return nil, fmt.Errorf("read tensor %s nDims: %w", name, err)
+		}
+		if nDims > maxGGUFTensorDims {
+			return nil, fmt.Errorf("tensor %s has excessive dimensions: %d (max %d)", name, nDims, maxGGUFTensorDims)
 		}
 		dims := make([]uint64, nDims)
 		for d := uint32(0); d < nDims; d++ {
@@ -221,6 +267,9 @@ func parseHeader(r *bytes.Reader) (*Header, error) {
 	curPos, _ := r.Seek(0, io.SeekCurrent)
 	alignment := int64(32)
 	if alg, ok := metadata["general.alignment"].(uint32); ok && alg > 0 {
+		if alg > maxGGUFAlignment {
+			return nil, fmt.Errorf("invalid GGUF alignment: %d (max %d)", alg, maxGGUFAlignment)
+		}
 		alignment = int64(alg)
 	}
 
@@ -237,10 +286,13 @@ func parseHeader(r *bytes.Reader) (*Header, error) {
 	}, nil
 }
 
-func readString(r io.Reader) (string, error) {
+func readString(r *bytes.Reader) (string, error) {
 	var length uint64
 	if err := binary.Read(r, binary.LittleEndian, &length); err != nil {
 		return "", err
+	}
+	if length > maxGGUFStringLen || length > uint64(r.Len()) {
+		return "", fmt.Errorf("invalid GGUF string length: %d (remaining %d)", length, r.Len())
 	}
 	buf := make([]byte, length)
 	if _, err := io.ReadFull(r, buf); err != nil {
@@ -249,7 +301,10 @@ func readString(r io.Reader) (string, error) {
 	return string(buf), nil
 }
 
-func readMetadataValue(r io.Reader, valType uint32) (interface{}, error) {
+func readMetadataValue(r *bytes.Reader, valType uint32, depth int) (interface{}, error) {
+	if depth > maxGGUFArrayDepth {
+		return nil, fmt.Errorf("GGUF metadata array nesting depth exceeds limit (%d)", maxGGUFArrayDepth)
+	}
 	switch valType {
 	case TypeUint8:
 		var v uint8
@@ -289,9 +344,12 @@ func readMetadataValue(r io.Reader, valType uint32) (interface{}, error) {
 		if err := binary.Read(r, binary.LittleEndian, &count); err != nil {
 			return nil, err
 		}
+		if count > maxGGUFArrayLen || count > uint64(r.Len()) {
+			return nil, fmt.Errorf("invalid GGUF array length: %d (remaining %d)", count, r.Len())
+		}
 		arr := make([]interface{}, count)
 		for i := uint64(0); i < count; i++ {
-			elem, err := readMetadataValue(r, elemType)
+			elem, err := readMetadataValue(r, elemType, depth+1)
 			if err != nil {
 				return nil, err
 			}

@@ -38,10 +38,10 @@ Traditional distributed inference requires synchronizing intermediate tensor act
 ### Configuration & Deployment
 ```bash
 # 1. On Node 1 (Draft Worker): Run draft model server on port 8081
-./goinfer --serve :8081 models/llama-3.2-1b-instruct.Q4_K_M.gguf
+./go-infer --serve :8081 models/llama-3.2-1b-instruct.Q4_K_M.gguf
 
 # 2. On Node 2 (Target Worker): Run target model with speculative acceleration
-./goinfer --dist-mode speculative \
+./go-infer --dist-mode speculative \
   --draft-server http://192.168.1.10:8081 \
   --draft-tokens 4 \
   models/llama-3.1-8b-instruct.Q4_K_M.gguf \
@@ -74,13 +74,13 @@ Only **1 network hop per token** (~0.2ms over Gigabit LAN), transferring a small
 ### Configuration & Deployment
 ```bash
 # 1. On Node 2 (Stage 2 - Final Layers):
-./goinfer --serve :8082 \
+./go-infer --serve :8082 \
   --dist-mode pipeline \
   --pipeline-layers 20-39 \
   models/llama-3-70b-instruct.Q4_K_M.gguf
 
 # 2. On Node 1 (Stage 1 - Initial Layers):
-./goinfer --serve :8081 \
+./go-infer --serve :8081 \
   --dist-mode pipeline \
   --pipeline-layers 0-19 \
   --pipeline-next http://192.168.1.12:8082 \
@@ -129,7 +129,7 @@ Located in the sidebar, the topology card dynamically indicates node status:
   - **Backend**: Hardware acceleration engine (`Apple Metal GPU`, `C Core Hybrid`, or `Pure Go (CPU)`)
 
 ### API Health Endpoint Cluster Telemetry
-Query `GET /health` to programmatically inspect cluster topology:
+Query `GET /health` (with `Authorization: Bearer <token>` if `--api-key` is enabled) to programmatically inspect cluster topology:
 ```json
 {
   "status": "healthy",
@@ -147,3 +147,32 @@ Query `GET /health` to programmatically inspect cluster topology:
   }
 }
 ```
+
+---
+
+## 6. Wire Protocols, Persistent Streams & Fault Tolerance
+
+`pkg/distributed` and the `/v1/dist/*` server endpoints provide three progressively lower-latency transport tiers and built-in resiliency:
+
+### Compact Binary Tensor Framing (`application/octet-stream`)
+- Both `/v1/dist/pipeline-forward` and `/v1/dist/tp-reduce` support an opt-in IEEE-754 little-endian binary codec (`GIB1` header + raw `float32` payload, [`pkg/distributed/binary.go`](../pkg/distributed/binary.go)) alongside standard `application/json`.
+- Setting `UseBinary: true` on `PipelineStage` or `TPCoordinator` shrinks tensor payloads by **~2–3×** and eliminates decimal float formatting/parsing overhead while automatically falling back to JSON if a peer responds with `application/json`.
+- `TPCoordinator.AllReduce` serializes the outgoing vector **once** prior to parallel fan-out and strictly propagates decode errors or vector-length mismatches instead of silently dropping partial sums.
+
+### Persistent Binary TCP & Unix Domain Socket Streams (`tcp://` / `unix://`)
+- For ultra-low-latency Pipeline Parallelism and Tensor Parallelism where per-layer HTTP header overhead matters, [`pkg/distributed/stream_transport.go`](../pkg/distributed/stream_transport.go) provides `StreamServer` and `StreamConnPool` with length-prefixed binary frames (`OpPipelineForward`, `OpTPReduce`, `OpHealth`), `TCP_NODELAY`, and automatic stale-socket reconnection.
+- Passing `tcp://host:port` or `unix:///path/to/worker.sock` as `NextURL` or in `Peers` automatically routes RPCs over persistent pooled sockets instead of HTTP.
+
+### Peer Health Checks & Circuit Breaker
+- **Health Probes**: Every HTTP node exposes `GET /v1/dist/health`, and `StreamServer` handles `OpHealth` pings. `PeerHealthChecker` ([`pkg/distributed/circuit_breaker.go`](../pkg/distributed/circuit_breaker.go)) supports on-demand and periodic background probing across both HTTP and TCP/UDS peers.
+- **Circuit Breaker**: `SpeculativeCoordinator` and `PipelineStage` include a per-peer `CircuitBreaker` (Closed → Open → Half-Open with exponential backoff). When a draft server becomes unreachable, speculative decoding trips Open and falls back immediately to target-only decoding without paying a 10-second HTTP timeout on every token step.
+
+---
+
+## 7. Cluster Security, Connection Pooling & Input Validation
+
+All distributed coordinators (`pkg/distributed`) and `/v1/dist/*` server handlers include built-in production hardening:
+- **Bearer Token Propagation**: Pass `--api-key <secret>` or set `GO_INFER_API_KEY` on all nodes; distributed clients automatically attach `Authorization: Bearer <token>` on inter-node RPCs (`/v1/dist/speculative-draft`, `/v1/dist/pipeline-forward`, `/v1/dist/tp-reduce`, `/v1/dist/health`).
+- **TLS 1.2+ & Native mTLS**: Servers support `--tls-cert`, `--tls-key`, and `--tls-client-ca` for HTTPS + HTTP/2 and mutual TLS. Distributed HTTP clients enforce `tls.VersionTLS12`, expose `NewClusterHTTPClientWithTLS` for custom CA/client certs, and provide `RequireTLS` to reject plain-HTTP peer URLs.
+- **Tuned HTTP/2 Connection Pooling**: Cluster clients use `ForceAttemptHTTP2: true`, `DisableCompression: true` (avoids gzip CPU overhead on LAN float32 vectors), `MaxIdleConnsPerHost: 32`, `30s` TCP keep-alives, automatic response body draining (`drainAndClose`) on error paths to preserve keep-alive sockets, and `32 MiB` response body caps.
+- **Request Validation & Bounds**: Server `/v1/dist/*` handlers enforce bounded request bodies (10–16 MiB), validate layer ranges, activation vector dimensions, and draft token counts (`1..16`), decode payloads prior to acquiring engine locks, and support context-aware cancellation while queued.

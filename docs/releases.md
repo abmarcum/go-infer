@@ -1,8 +1,8 @@
 # Release Notes
 
-## `v0.2.0`
+## `v0.3.0`
 
-`v0.2.0` is a major runtime, GPU acceleration, security, and networking release.
+`v0.3.0` is a major runtime, GPU acceleration, security, and networking release.
 
 ### Highlights
 
@@ -29,6 +29,15 @@
 
 ---
 
+## `v0.2.0`
+
+- Added Asimov's Three Laws 4-layer runtime guardrails pipeline (`pkg/guardrails`, `/v1/generate`) and optional hybrid C-core engine (`inference_core.c`).
+- Added reasoning and math capabilities: Best-of-$N$ self-consistency majority voting, embedded PAL calculator (`--calc`), DeepSeek-R1 `<think>` mode, and JSON grammar decoding.
+- Upgraded the embedded streaming Web UI with dual themes (**Dark Cyber** and **Apple Minimal**), document attachment, telemetry inspector, and cluster topology panel.
+- Added MIT license.
+
+---
+
 ## `v0.1.0`
 
-Initial release of `go-infer` featuring pure-Go GGUF inference, Apple Metal GPU support, OpenAI/Ollama HTTP APIs, embedded dual-theme Web UI, Asimov 4-layer guardrails with optional `--c-core` hybrid engine, distributed speculative/pipeline/tensor-parallel coordinators, and native `.deb`/`.rpm` packaging.
+Initial release of `go-infer` featuring pure-Go GGUF inference, Apple Metal GPU support, OpenAI/Ollama HTTP APIs, embedded Web UI, distributed speculative/pipeline/tensor-parallel coordinators, and native `.deb`/`.rpm` packaging.

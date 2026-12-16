@@ -6,7 +6,7 @@
 
 **Zero-dependency LLM inference runtime in Go & C with Apple Metal GPU acceleration, native Qwen4 MoE & Qwen3.5 support, OpenAI/Ollama APIs, Asimov guardrails, and distributed clustering.**
 
-[![Release](https://img.shields.io/badge/Release-v0.2.0-blue)](docs/releases.md)
+[![Release](https://img.shields.io/badge/Release-v0.3.0-blue)](docs/releases.md)
 [![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=flat&logo=go)](https://go.dev/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20External-brightgreen)](go.mod)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20|%20Linux%20|%20Windows%20|%20iOS-blue)](docs/packaging-and-deployment.md)
@@ -19,15 +19,15 @@
 
 ## Overview
 
-**`go-infer`** (`v0.2.0`) runs **GGUF** (`Q2_K`–`Q8_0`, `F16`, `F32`) and **sharded safetensors** (`W4A16_NVFP4`, `MXFP8`, `BF16`) models—including Llama, DeepSeek, Qwen3.5, and Qwen4 57B MoE—from a single self-contained binary with zero external Go dependencies.
+**`go-infer`** (`v0.3.0`) runs **GGUF** (`Q2_K`–`Q8_0`, `F16`, `F32`) and **sharded safetensors** (`W4A16_NVFP4`, `MXFP8`, `BF16`) models—including Llama, DeepSeek, Qwen3.5, and Qwen4 57B MoE—from a single self-contained binary with zero external Go dependencies.
 
-### What's New in `v0.2.0`
+### What's New in `v0.3.0`
 - **Native Qwen4 MoE & Metal GPU Overhaul**: Zero-copy sharded safetensors (`0` open FDs), `NVFP4`/`MXFP8`/`BF16` & `simdgroup_half8x8` GGUF Metal kernels. On Apple M1 Max, `qwen4:latest` loads in **0.62 s** (**11.7× faster** than Ollama `0.40.22`) and decodes at **35–37 tok/s** ([Benchmarks](docs/benchmarks.md)).
 - **Production Networking & APIs**: Native TLS 1.2+/mTLS + HTTP/2, graceful shutdown, per-client rate limiting, OpenAI `/v1/models` + `/v1/completions` + `stop` + streaming `usage`, SSE `: keep-alive` heartbeats, Prometheus latency/TTFT histograms, and resumable parallel Hugging Face downloads ([API Reference](docs/api-reference.md)).
 - **Low-Latency Distributed Transport**: Compact IEEE-754 binary tensor framing, persistent `tcp://`/`unix://` binary streams, `/v1/dist/health` probing, and per-peer circuit breakers ([Distributed Guide](docs/distributed.md)).
 - **Security & Guardrails**: Unconditional server-side Asimov 4-layer guardrails with Unicode/homoglyph/zero-width normalization, constant-time Bearer auth, and hardened GGUF/calculator bounds ([Guardrails Guide](docs/guardrails.md)).
 
-See the full **[v0.2.0 Release Notes](docs/releases.md)** for details.
+See the full **[v0.3.0 Release Notes](docs/releases.md)** for details.
 
 ---
 
@@ -61,8 +61,8 @@ Open **`http://localhost:8080`** for the dual-theme streaming Web UI.
 | **[Distributed Inference](docs/distributed.md)** | Speculative Decoding, Pipeline Parallelism, Tensor Parallelism, IEEE-754 binary framing, persistent `tcp://`/`unix://` streams, health checks, and circuit breakers. |
 | **[Asimov Guardrails](docs/guardrails.md)** | 4-layer safety pipeline, anti-evasion Unicode/multilingual boundary validation, custom constitutions, streaming halts, and `--c-core` hybrid engine. |
 | **[Reasoning & Tools](docs/reasoning-and-tools.md)** | Best-of-$N$ self-consistency with zero-cost KV branching, hardened PAL calculator (`--calc`), CoT `<think>` isolation, and zero-alloc JSON grammar mode. |
-| **[Packaging & Deployment](docs/packaging-and-deployment.md)** | Native `v0.2.0` `.deb`/`.rpm` builder, systemd, Docker & Compose, TLS/mTLS production setup, Apple Metal / iOS, Windows `mmap`, and cross-compilation. |
-| **[Release Notes](docs/releases.md)** | Complete changelog for `v0.2.0` and `v0.1.0`. |
+| **[Packaging & Deployment](docs/packaging-and-deployment.md)** | Native `v0.3.0` `.deb`/`.rpm` builder, systemd, Docker & Compose, TLS/mTLS production setup, Apple Metal / iOS, Windows `mmap`, and cross-compilation. |
+| **[Release Notes](docs/releases.md)** | Complete changelog for `v0.3.0`, `v0.2.0`, and `v0.1.0`. |
 
 ---
 

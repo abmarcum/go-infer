@@ -1,4 +1,4 @@
-# CLI & Configuration Reference (`v0.2.0`)
+# CLI & Configuration Reference (`v0.3.0`)
 
 `go-infer` supports single-prompt execution, interactive REPL chat, an OpenAI/Ollama-compatible HTTP/HTTPS server with embedded Web UI, Hugging Face model pulling, and distributed clustering from a single binary.
 

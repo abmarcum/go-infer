@@ -1,6 +1,6 @@
-# Performance Benchmarks (`v0.2.0`)
+# Performance Benchmarks (`v0.3.0`)
 
-This page documents local inference performance benchmarks comparing **`go-infer` (`v0.2.0`, Apple Metal GPU)** against **Ollama `0.40.22`** on Apple Silicon.
+This page documents local inference performance benchmarks comparing **`go-infer` (`v0.3.0`, Apple Metal GPU)** against **Ollama `0.40.22`** on Apple Silicon.
 
 ---
 

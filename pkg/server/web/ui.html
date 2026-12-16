@@ -1309,99 +1309,120 @@
     let serverMetadata = {};
     let latestRunStats = { tps: '0.0', ttft: 0, count: 0, duration: '0.00' };
 
-    // API Key Persistence
+    // API Key Persistence (sessionStorage only; clear any legacy localStorage entry)
     const apiKeyInput = document.getElementById('api-key-input');
-    if (localStorage.getItem('go_infer_api_key')) {
-      apiKeyInput.value = localStorage.getItem('go_infer_api_key');
+    try { localStorage.removeItem('go_infer_api_key'); } catch (_) {}
+    if (sessionStorage.getItem('go_infer_api_key')) {
+      apiKeyInput.value = sessionStorage.getItem('go_infer_api_key');
     }
+
+    function authHeaders(base = {}) {
+      const h = { ...base };
+      const key = apiKeyInput.value.trim();
+      if (key) {
+        h['Authorization'] = 'Bearer ' + key;
+      }
+      return h;
+    }
+
+    function loadServerMetadata() {
+      // 4. FETCH HEALTH, TOPOLOGY, GUARDRAILS & PERSONAS
+      fetch('/health', { headers: authHeaders() })
+        .then(r => r.json())
+        .then(d => {
+          serverMetadata = d;
+
+          // Model name
+          const activeModel = d.model || 'GGUF';
+          populateModelOption(activeModel, true);
+
+          // Topology / Cluster info
+          if (d.cluster) {
+            const c = d.cluster;
+            const topoIcon = document.getElementById('topology-icon');
+            const topoName = document.getElementById('topology-name');
+            const topoSub = document.getElementById('topology-sub');
+            const topoBadge = document.getElementById('topology-badge');
+            const topoMode = document.getElementById('topo-mode');
+            const topoRole = document.getElementById('topo-role');
+            const topoPeers = document.getElementById('topo-peers');
+
+            topoMode.textContent = c.mode === 'cluster' ? 'Cluster Active' : 'Standalone';
+            topoRole.textContent = c.role || 'Single Node';
+
+            const activeBackend = c.backend || d.backend;
+            if (activeBackend) {
+              document.getElementById('topo-backend').textContent = activeBackend;
+            }
+
+            if (c.is_standalone) {
+              topoIcon.textContent = '🟢';
+              topoName.textContent = 'Standalone Node';
+              topoSub.textContent = 'Single Node · Local Engine';
+              topoBadge.textContent = 'Local';
+              topoPeers.textContent = '0 (Local Only)';
+            } else {
+              topoIcon.textContent = '🌐';
+              topoName.textContent = 'Cluster Connected';
+              topoSub.textContent = `${c.connected_count || 1} Nodes Active`;
+              topoBadge.textContent = `${c.dist_mode || 'Distributed'}`;
+              topoPeers.textContent = (c.peers && c.peers.length > 0) ? c.peers.join(', ') : 'Cluster Stage';
+            }
+          }
+
+          // Asimov Guardrails
+          if (d.guardrails !== undefined) {
+            setGuardrailsState(!!d.guardrails);
+          }
+
+          // Constitution Rules
+          if (d.constitution && Array.isArray(d.constitution)) {
+            const lawsList = document.getElementById('laws-list');
+            lawsList.innerHTML = '';
+            d.constitution.forEach((rule, idx) => {
+              const item = document.createElement('div');
+              item.className = 'law-item';
+              item.innerHTML = `
+                <span class="law-num">Rule ${idx + 1}</span>
+                <p class="law-text">${escapeHTML(rule)}</p>
+              `;
+              lawsList.appendChild(item);
+            });
+            document.getElementById('laws-toggle-title').textContent = `📜 Constitution (${d.constitution.length} Rules)`;
+          }
+          if (d.guardrails_rules_path) {
+            document.getElementById('rules-source-badge').textContent = `Loaded from: ${d.guardrails_rules_path}`;
+          }
+
+          // Personas
+          if (d.personas && Array.isArray(d.personas)) {
+            populatePersonas(d.personas);
+          }
+        }).catch(() => {
+          populateModelOption('go-infer', true);
+        });
+
+      // 5. FETCH MODELS FROM /api/tags (#2 Enhancement: Model Switcher)
+      fetch('/api/tags', { headers: authHeaders() })
+        .then(r => r.ok ? r.json() : null)
+        .then(d => {
+          if (d && d.models && Array.isArray(d.models)) {
+            d.models.forEach(m => populateModelOption(m.name, m.active));
+          }
+        }).catch(() => {});
+    }
+
     apiKeyInput.onchange = () => {
-      localStorage.setItem('go_infer_api_key', apiKeyInput.value.trim());
+      const val = apiKeyInput.value.trim();
+      if (val) {
+        sessionStorage.setItem('go_infer_api_key', val);
+      } else {
+        sessionStorage.removeItem('go_infer_api_key');
+      }
+      loadServerMetadata();
     };
 
-    // 4. FETCH HEALTH, TOPOLOGY, GUARDRAILS & PERSONAS
-    fetch('/health')
-      .then(r => r.json())
-      .then(d => {
-        serverMetadata = d;
-
-        // Model name
-        const activeModel = d.model || 'GGUF';
-        populateModelOption(activeModel, true);
-
-        // Topology / Cluster info
-        if (d.cluster) {
-          const c = d.cluster;
-          const topoIcon = document.getElementById('topology-icon');
-          const topoName = document.getElementById('topology-name');
-          const topoSub = document.getElementById('topology-sub');
-          const topoBadge = document.getElementById('topology-badge');
-          const topoMode = document.getElementById('topo-mode');
-          const topoRole = document.getElementById('topo-role');
-          const topoPeers = document.getElementById('topo-peers');
-
-          topoMode.textContent = c.mode === 'cluster' ? 'Cluster Active' : 'Standalone';
-          topoRole.textContent = c.role || 'Single Node';
-
-          const activeBackend = c.backend || d.backend;
-          if (activeBackend) {
-            document.getElementById('topo-backend').textContent = activeBackend;
-          }
-
-          if (c.is_standalone) {
-            topoIcon.textContent = '🟢';
-            topoName.textContent = 'Standalone Node';
-            topoSub.textContent = 'Single Node · Local Engine';
-            topoBadge.textContent = 'Local';
-            topoPeers.textContent = '0 (Local Only)';
-          } else {
-            topoIcon.textContent = '🌐';
-            topoName.textContent = 'Cluster Connected';
-            topoSub.textContent = `${c.connected_count || 1} Nodes Active`;
-            topoBadge.textContent = `${c.dist_mode || 'Distributed'}`;
-            topoPeers.textContent = (c.peers && c.peers.length > 0) ? c.peers.join(', ') : 'Cluster Stage';
-          }
-        }
-
-        // Asimov Guardrails
-        if (d.guardrails !== undefined) {
-          setGuardrailsState(!!d.guardrails);
-        }
-
-        // Constitution Rules
-        if (d.constitution && Array.isArray(d.constitution)) {
-          const lawsList = document.getElementById('laws-list');
-          lawsList.innerHTML = '';
-          d.constitution.forEach((rule, idx) => {
-            const item = document.createElement('div');
-            item.className = 'law-item';
-            item.innerHTML = `
-              <span class="law-num">Rule ${idx + 1}</span>
-              <p class="law-text">${escapeHTML(rule)}</p>
-            `;
-            lawsList.appendChild(item);
-          });
-          document.getElementById('laws-toggle-title').textContent = `📜 Constitution (${d.constitution.length} Rules)`;
-        }
-        if (d.guardrails_rules_path) {
-          document.getElementById('rules-source-badge').textContent = `Loaded from: ${d.guardrails_rules_path}`;
-        }
-
-        // Personas
-        if (d.personas && Array.isArray(d.personas)) {
-          populatePersonas(d.personas);
-        }
-      }).catch(() => {
-        populateModelOption('go-infer', true);
-      });
-
-    // 5. FETCH MODELS FROM /api/tags (#2 Enhancement: Model Switcher)
-    fetch('/api/tags')
-      .then(r => r.json())
-      .then(d => {
-        if (d.models && Array.isArray(d.models)) {
-          d.models.forEach(m => populateModelOption(m.name, m.active));
-        }
-      }).catch(() => {});
+    loadServerMetadata();
 
     function populateModelOption(modelName, isActive) {
       if (!modelName) return;

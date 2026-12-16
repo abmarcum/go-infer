@@ -180,6 +180,15 @@ func TestServerWebUI(t *testing.T) {
 	if !bytes.Contains(rec.Body.Bytes(), []byte("go-infer")) {
 		t.Errorf("Expected Web UI HTML to contain 'go-infer'")
 	}
+	if rec.Header().Get("X-Frame-Options") != "DENY" {
+		t.Errorf("Expected X-Frame-Options: DENY, got %q", rec.Header().Get("X-Frame-Options"))
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Errorf("Expected X-Content-Type-Options: nosniff, got %q", rec.Header().Get("X-Content-Type-Options"))
+	}
+	if rec.Header().Get("Content-Security-Policy") == "" {
+		t.Errorf("Expected non-empty Content-Security-Policy header on Web UI")
+	}
 }
 
 func TestServerMetrics(t *testing.T) {

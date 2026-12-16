@@ -2984,13 +2984,18 @@ int metal_init(void) {
     id<MTLLibrary> library = nil;
     NSError* error = nil;
 
-    // 1. Try loading pre-compiled kernels.metallib
+    // 1. Try loading pre-compiled kernels.metallib only from trusted bundle path or explicit opt-in env var.
+    // Security: Do not load shaders from relative CWD paths to prevent untrusted directory shader hijacking.
     NSFileManager* fm = [NSFileManager defaultManager];
-    NSArray* possiblePaths = @[
-        @"pkg/metal/kernels.metallib",
-        @"kernels.metallib",
-        [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"kernels.metallib"]
-    ];
+    NSMutableArray* possiblePaths = [NSMutableArray array];
+    const char* envLib = getenv("GO_INFER_METALLIB_PATH");
+    if (envLib && envLib[0] != '\0') {
+        [possiblePaths addObject:[NSString stringWithUTF8String:envLib]];
+    }
+    NSString* bundlePath = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"kernels.metallib"];
+    if (bundlePath) {
+        [possiblePaths addObject:bundlePath];
+    }
 
     for (NSString* path in possiblePaths) {
         if ([fm fileExistsAtPath:path]) {

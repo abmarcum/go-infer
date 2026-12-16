@@ -264,6 +264,12 @@ func (p *Parser) parseTerm() (float64, error) {
 
 // parsePower handles exponentiation: ^ or ** (right associative)
 func (p *Parser) parsePower() (float64, error) {
+	p.depth++
+	defer func() { p.depth-- }()
+	if p.depth > MaxRecursionDepth {
+		return 0, fmt.Errorf("recursion depth limit exceeded (%d): expression too deeply nested", MaxRecursionDepth)
+	}
+
 	val, err := p.parseUnary()
 	if err != nil {
 		return 0, err
@@ -287,6 +293,13 @@ func (p *Parser) parsePower() (float64, error) {
 
 // parseUnary handles unary minus and plus: -x, +x
 func (p *Parser) parseUnary() (float64, error) {
+	if p.cur.Type == TokMinus || p.cur.Type == TokPlus {
+		p.depth++
+		defer func() { p.depth-- }()
+		if p.depth > MaxRecursionDepth {
+			return 0, fmt.Errorf("recursion depth limit exceeded (%d): expression too deeply nested", MaxRecursionDepth)
+		}
+	}
 	if p.cur.Type == TokMinus {
 		if err := p.consume(TokMinus); err != nil {
 			return 0, err

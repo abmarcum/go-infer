@@ -10,6 +10,7 @@ import (
 	"go-inference/pkg/sampler"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -77,9 +78,9 @@ func main() {
 
 	// 1. Benchmark Native Ollama
 	fmt.Println(">>> [1/2] Running Native Ollama (llama.cpp / GPU / C++)...")
-	ollamaText, ollamaTPS, ollamaDur, err := benchmarkOllama(ollamaURL, modelName, prompt, maxTokens)
-	if err != nil {
-		fmt.Printf("Ollama test skipped / failed: %v\n", err)
+	ollamaText, ollamaTPS, ollamaDur, ollamaErr := benchmarkOllama(ollamaURL, modelName, prompt, maxTokens)
+	if ollamaErr != nil {
+		fmt.Printf("Ollama test skipped / failed: %v\n", ollamaErr)
 	} else {
 		fmt.Printf("Ollama Output:\n%s\n", strings.TrimSpace(ollamaText))
 		fmt.Printf("Ollama Speed:  %.2f tokens/sec (Time: %v)\n\n", ollamaTPS, ollamaDur)
@@ -101,7 +102,7 @@ func main() {
 		fmt.Println("===============================================================")
 		fmt.Printf("%-25s | %-15s | %-15s\n", "Engine", "Speed (tokens/s)", "Total Latency")
 		fmt.Println("---------------------------------------------------------------")
-		if err == nil {
+		if ollamaErr == nil {
 			fmt.Printf("%-25s | %-15.2f | %-15v\n", "Ollama Native (C++/GPU)", ollamaTPS, ollamaDur)
 		}
 		fmt.Printf("%-25s | %-15.2f | %-15v\n", "go-infer (Pure Go)", goTPS, goPrefill+goGen)
@@ -126,34 +127,48 @@ func benchmarkOllama(url, model, prompt string, maxTokens int) (string, float64,
 	}
 
 	start := time.Now()
-	resp, err := http.Post(url, "application/json", bytes.NewReader(data))
+	client := &http.Client{
+		Timeout: 5 * time.Minute,
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   10 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ResponseHeaderTimeout: 60 * time.Second,
+			DisableCompression:    true,
+		},
+	}
+	resp, err := client.Post(url, "application/json", bytes.NewReader(data))
 	if err != nil {
 		return "", 0, 0, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 		return "", 0, 0, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
 	}
 
 	var sb strings.Builder
-	reader := bufio.NewReader(resp.Body)
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	var lastChunk OllamaResponse
 
-	for {
-		line, err := reader.ReadBytes('\n')
-		if err != nil {
-			break
-		}
+	for scanner.Scan() {
 		var chunk OllamaResponse
-		if err := json.Unmarshal(line, &chunk); err == nil {
+		if err := json.Unmarshal(scanner.Bytes(), &chunk); err == nil {
 			sb.WriteString(chunk.Response)
 			if chunk.Done {
 				lastChunk = chunk
 				break
 			}
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", 0, 0, fmt.Errorf("read stream: %w", err)
 	}
 	dur := time.Since(start)
 

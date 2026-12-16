@@ -45,11 +45,7 @@ func TestResolveModelPathOllamaManifest(t *testing.T) {
 	}
 
 	mf := ollamaManifest{
-		Layers: []struct {
-			MediaType string `json:"mediaType"`
-			Digest    string `json:"digest"`
-			Size      int64  `json:"size"`
-		}{
+		Layers: []ollamaLayer{
 			{
 				MediaType: "application/vnd.ollama.image.model",
 				Digest:    "sha256:1234567890abcdef",
@@ -68,5 +64,49 @@ func TestResolveModelPathOllamaManifest(t *testing.T) {
 	}
 	if resolved != blobPath {
 		t.Errorf("got %q, want %q", resolved, blobPath)
+	}
+}
+
+func TestResolveModelPathOllamaSafetensorsManifest(t *testing.T) {
+	tmpDir := t.TempDir()
+	homeDir := filepath.Join(tmpDir, "home")
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+
+	modelsDir := filepath.Join(homeDir, ".ollama", "models")
+	manifestDir := filepath.Join(modelsDir, "manifests", "registry.ollama.ai", "library", "qwen4")
+	if err := os.MkdirAll(manifestDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	mfPath := filepath.Join(manifestDir, "latest")
+	mf := ollamaManifest{
+		Format: "safetensors",
+		Runner: "mlx",
+		Layers: []ollamaLayer{
+			{
+				MediaType: "application/vnd.ollama.image.tensor",
+				Digest:    "sha256:abcdef0123456789",
+				Size:      2048,
+				Name:      "lm_head.weight",
+			},
+		},
+	}
+	mfBytes, _ := json.Marshal(mf)
+	if err := os.WriteFile(mfPath, mfBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved, err := ResolveModelPath("qwen4:latest")
+	if err != nil {
+		t.Fatalf("ResolveModelPath failed on safetensors manifest: %v", err)
+	}
+	if resolved != mfPath {
+		t.Errorf("got %q, want manifest path %q", resolved, mfPath)
+	}
+}
+
+func TestResolveModelPathRejectsTraversal(t *testing.T) {
+	if _, err := ResolveModelPath("../../etc/passwd:latest"); err == nil {
+		t.Errorf("Expected error for path traversal in Ollama model tag")
 	}
 }

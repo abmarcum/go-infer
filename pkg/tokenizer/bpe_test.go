@@ -48,3 +48,33 @@ func TestTokenizerSpecialTokens(t *testing.T) {
 		t.Errorf("Expected token[1] to be special token ID 3 (<|eot_id|>), got %d", tokens[1])
 	}
 }
+
+func TestTokenizerHeapMergeOrderingAndLongInput(t *testing.T) {
+	vocab := []string{
+		"<unk>", "<s>", "</s>",
+		"h", "e", "l", "o", " ",
+		"he", "ll", "hell", "hello",
+		"<|im_start|>", "<|im_end|>",
+	}
+	merges := []string{
+		"h e",
+		"l l",
+		"he ll",
+		"hell o",
+	}
+	tok := NewTokenizer(vocab, merges, 1, 2)
+
+	// Verify repeated long prompt encodes cleanly into merged 'hello' tokens + special tokens
+	var text string
+	for i := 0; i < 200; i++ {
+		text += "hello "
+	}
+	text = "<|im_start|>" + text + "<|im_end|>"
+	tokens := tok.Encode(text, false)
+	if tokens[0] != 12 || tokens[len(tokens)-1] != 13 {
+		t.Fatalf("Expected special tokens at boundaries, got first=%d last=%d", tokens[0], tokens[len(tokens)-1])
+	}
+	if decoded := tok.Decode(tokens[1 : len(tokens)-1]); decoded != text[len("<|im_start|>"):len(text)-len("<|im_end|>")] {
+		t.Errorf("Round-trip decode mismatch on long text")
+	}
+}

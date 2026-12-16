@@ -31,7 +31,6 @@ type ConsensusResult struct {
 }
 
 var (
-	boxedRegex        = regexp.MustCompile(`\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}`)
 	gsm8kRegex        = regexp.MustCompile(`(?m)####\s*([^\n\r]+)`)
 	finalAnswerRegex  = regexp.MustCompile(`(?i)(?:final\s+answer|the\s+answer\s+is|answer:)\s*[:=]?\s*([^\n\r]+)`)
 	boldAnswerRegex   = regexp.MustCompile(`\*\*\$?([0-9]+(?:\.[0-9]+)?)\*\*`)

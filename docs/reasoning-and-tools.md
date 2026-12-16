@@ -14,7 +14,7 @@ Unlike naive implementations that re-evaluate the full prompt $N$ times, `go-inf
 
 ### CLI Usage Example
 ```bash
-./goinfer --best-of-n 5 models/deepseek-r1-distill-qwen-1.5b.gguf \
+./go-infer --best-of-n 5 models/deepseek-r1-distill-qwen-1.5b.gguf \
   "Janet’s ducks lay 16 eggs per day. She eats three for breakfast and bakes muffins with four. She sells the remainder at the farmers' market for $2 per egg. How much in dollars does she make daily?"
 ```
 
@@ -46,14 +46,14 @@ When `--calc` is active, the engine monitors the generation stream:
 4. Token generation resumes with exact arithmetic grounding.
 
 ### Security & Denial-of-Service (DoS) Protection
-Implemented in [`pkg/reasoning/calculator.go`](file:///Users/andrewmarcum/git/go-infer/pkg/reasoning/calculator.go) to protect production runtime services:
+Implemented in [`pkg/reasoning/calculator.go`](../pkg/reasoning/calculator.go) to protect production runtime services:
 - **Expression Length Limit (`MaxExprLength = 2048`)**: Rejects payload inflation attacks attempting to stall token generation.
-- **AST Recursion Depth Limit (`MaxRecursionDepth = 64`)**: Strictly bounds recursive descent parser depth, preventing stack overflow crashes on deeply nested adversarial parentheses `((((...))))`.
+- **AST Recursion Depth Limit (`MaxRecursionDepth = 64`)**: Strictly enforced across **all** recursive parser paths (expressions, terms, unary operators, powers, parenthesized groups, and function calls), preventing stack overflow crashes on deeply nested adversarial inputs like `((((...))))` or `----...`.
 - **Power & Exponent Bounds (`MaxExponent = 1000`)**: Prevents floating-point infinity and NaN lockups from extreme exponents.
 
 ### CLI Usage Example
 ```bash
-./goinfer --calc models/llama-3.2-1b-instruct.Q4_K_M.gguf \
+./go-infer --calc models/llama-3.2-1b-instruct.Q4_K_M.gguf \
   "What is 3^7 * sqrt(144) - 250?"
 ```
 
@@ -71,7 +71,7 @@ Models trained on Chain-of-Thought (CoT) and Reinforcement Learning (e.g. DeepSe
 
 ### CLI Usage Example
 ```bash
-./goinfer --reasoning models/deepseek-r1-distill-qwen-1.5b.gguf \
+./go-infer --reasoning models/deepseek-r1-distill-qwen-1.5b.gguf \
   "Prove that the square root of 2 is irrational."
 ```
 
@@ -80,7 +80,7 @@ Models trained on Chain-of-Thought (CoT) and Reinforcement Learning (e.g. DeepSe
 ## 4. Structured JSON Grammar Decoding
 
 ### Overview
-Enforces guaranteed, schema-valid JSON generation by masking invalid token logits at each decoding step. The model is constrained to emit tokens that strictly adhere to JSON grammar rules, eliminating syntax errors in automated agent workflows.
+Enforces guaranteed, schema-valid JSON generation by masking invalid token logits in-place (zero full-buffer cloning per token in [`pkg/sampler`](../pkg/sampler)) at each decoding step. The model is constrained to emit tokens that strictly adhere to JSON grammar rules, eliminating syntax errors in automated agent workflows.
 
 ### Enabling via OpenAI API
 ```bash

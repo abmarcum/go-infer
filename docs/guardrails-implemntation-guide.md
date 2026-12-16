@@ -1,5 +1,7 @@
 # Implementation Guide: Asimov-Guarded Hybrid LLM Inference Engine
 
+> **Note:** This document is the original prototype design specification. For the current production architecture—including extended Unicode/zero-width anti-evasion normalization, server-enforced constitutions, constant-time API auth, and real-time streaming guardrails—see [Asimov Guardrails Guide](guardrails.md).
+
 This document outlines the architecture, setup, and deployment instructions for a hybrid LLM inference engine featuring runtime guardrails based on Asimov’s Three Laws of Robotics. The system combines a high-performance **C-based open weights execution core** with a **Go-based orchestration API and safety middleware**.
 
 ---

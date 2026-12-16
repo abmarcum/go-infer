@@ -6,6 +6,7 @@ import (
 	"go-inference/pkg/math"
 	"go-inference/pkg/metal"
 	"go-inference/pkg/reasoning"
+	"go-inference/pkg/safetensors"
 	"go-inference/pkg/sampler"
 	"go-inference/pkg/tokenizer"
 	"math/rand"
@@ -23,6 +24,10 @@ type Engine struct {
 	GEMV               *math.GEMVEngine
 	Arena              *MemoryArena
 	Weights            *Weights
+	RoPE               *math.RoPETable
+	LayerWeights       []LayerWeightsCache
+	OutputNormW        []float32
+	OutputWeight       ResolvedTensor
 	MetalLayers              []metal.LayerWeights
 	PreallocatedLayers       *metal.PreallocatedLayers
 	MetalQwen35Layers        []metal.Qwen35LayerWeights
@@ -32,7 +37,10 @@ type Engine struct {
 	OutWeightTyp             int
 	TokenEmbdBuf             unsafe.Pointer
 	TokenEmbdTyp             int
+	KVType                   KVCacheType
 	PrefixCache              *PrefixCache
+	gpuKVTokens              []int // Exact token sequence currently resident in Metal global KV buffers
+	Qwen4                    *qwen4Runtime
 	mu                       sync.Mutex
 }
 
@@ -42,8 +50,12 @@ type ChatMessage struct {
 	Content string `json:"content"`
 }
 
-// LoadModel opens and initializes a GGUF model file into the inference engine.
+// LoadModel opens and initializes a GGUF or sharded safetensors model into the inference engine.
 func LoadModel(filePath string, numThreads int) (*Engine, error) {
+	if safetensors.IsSafetensorsSource(filePath) {
+		return loadQwen4Model(filePath, numThreads)
+	}
+
 	reader, err := gguf.OpenFile(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("open GGUF file: %w", err)
@@ -337,6 +349,31 @@ func LoadModel(filePath string, numThreads int) (*Engine, error) {
 
 	preallocatedLayers := metal.NewPreallocatedLayers(metalLayers)
 
+	var ropeTable *math.RoPETable
+	var layerWeights []LayerWeightsCache
+	if arch != "qwen35" {
+		ropeTable = math.NewRoPETable(cfg.SeqLen, cfg.HeadDim(), cfg.RopeTheta)
+		layerWeights = make([]LayerWeightsCache, numLayers)
+		for l := 0; l < numLayers; l++ {
+			layerWeights[l] = LayerWeightsCache{
+				AttnNorm: weights.Get1DWeight(fmt.Sprintf("blk.%d.attn_norm.weight", l), cfg.Dim),
+				FFNNorm:  weights.Get1DWeight(fmt.Sprintf("blk.%d.ffn_norm.weight", l), cfg.Dim),
+				BQ:       weights.Get1DBias(fmt.Sprintf("blk.%d.attn_q.bias", l)),
+				BK:       weights.Get1DBias(fmt.Sprintf("blk.%d.attn_k.bias", l)),
+				BV:       weights.Get1DBias(fmt.Sprintf("blk.%d.attn_v.bias", l)),
+				WQ:       weights.ResolveTensor(fmt.Sprintf("blk.%d.attn_q.weight", l)),
+				WK:       weights.ResolveTensor(fmt.Sprintf("blk.%d.attn_k.weight", l)),
+				WV:       weights.ResolveTensor(fmt.Sprintf("blk.%d.attn_v.weight", l)),
+				WO:       weights.ResolveTensor(fmt.Sprintf("blk.%d.attn_output.weight", l)),
+				FFNGate:  weights.ResolveTensor(fmt.Sprintf("blk.%d.ffn_gate.weight", l)),
+				FFNUp:    weights.ResolveTensor(fmt.Sprintf("blk.%d.ffn_up.weight", l)),
+				FFNDown:  weights.ResolveTensor(fmt.Sprintf("blk.%d.ffn_down.weight", l)),
+			}
+		}
+	}
+	outNormW := weights.Get1DWeight("output_norm.weight", cfg.Dim)
+	outWeight := weights.ResolveTensor("output.weight")
+
 	return &Engine{
 		Config:                   cfg,
 		Reader:                   reader,
@@ -344,6 +381,10 @@ func LoadModel(filePath string, numThreads int) (*Engine, error) {
 		GEMV:                     gemv,
 		Arena:                    arena,
 		Weights:                  weights,
+		RoPE:                     ropeTable,
+		LayerWeights:             layerWeights,
+		OutputNormW:              outNormW,
+		OutputWeight:             outWeight,
 		MetalLayers:              metalLayers,
 		PreallocatedLayers:       preallocatedLayers,
 		MetalQwen35Layers:        qwen35Layers,
@@ -353,12 +394,30 @@ func LoadModel(filePath string, numThreads int) (*Engine, error) {
 		OutWeightTyp:             outWeightTyp,
 		TokenEmbdBuf:             tokenEmbdBuf,
 		TokenEmbdTyp:             tokenEmbdTyp,
+		KVType:                   KVTypeF32,
 		PrefixCache:              NewPrefixCache(32),
 	}, nil
 }
 
+// SetKVType configures the KV-cache storage precision used by NewKVCache ("f32", "q8_0", or "q4_0").
+func (e *Engine) SetKVType(kvType string) {
+	switch strings.ToLower(strings.TrimSpace(kvType)) {
+	case "q8_0":
+		e.KVType = KVTypeQ8_0
+	case "q4_0":
+		e.KVType = KVTypeQ4_0
+	default:
+		e.KVType = KVTypeF32
+	}
+}
+
 // Close frees model resources and memory mappings.
 func (e *Engine) Close() error {
+	if e.Qwen4 != nil {
+		err := e.Qwen4.Close()
+		e.Qwen4 = nil
+		return err
+	}
 	if e.PreallocatedLayers != nil {
 		e.PreallocatedLayers.Free()
 		e.PreallocatedLayers = nil
@@ -366,6 +425,10 @@ func (e *Engine) Close() error {
 	if e.PreallocatedQwen35Layers != nil {
 		e.PreallocatedQwen35Layers.Free()
 		e.PreallocatedQwen35Layers = nil
+	}
+	if e.GEMV != nil {
+		e.GEMV.Close()
+		e.GEMV = nil
 	}
 	if e.Weights != nil {
 		e.Weights.Close()
@@ -376,19 +439,21 @@ func (e *Engine) Close() error {
 	return nil
 }
 
-// NewKVCache allocates a KV cache suited for this engine's model with default F32 precision.
+// NewKVCache allocates a KV cache suited for this engine's model using the configured KVType precision.
 func (e *Engine) NewKVCache() *KVCache {
-	kv := NewKVCache(e.Config.NumLayers, e.Config.SeqLen, e.Config.KVDim())
-	if e.Config.Architecture == "qwen35" {
-		ssmChannels := e.Config.SSMInnerSize + 2*e.Config.SSMGroupCount*e.Config.SSMStateSize
-		kv.InitSSM(e.Config.NumLayers, e.Config.SSMConvKernel, ssmChannels, e.Config.SSMInnerSize, e.Config.SSMStateSize)
-		metal.ResetSSMState()
+	kvType := e.KVType
+	if kvType == "" {
+		kvType = KVTypeF32
 	}
-	return kv
+	return e.NewQuantizedKVCache(kvType)
 }
 
 // NewQuantizedKVCache allocates a KV cache with the specified precision type (f32, q8_0, q4_0).
 func (e *Engine) NewQuantizedKVCache(kvType KVCacheType) *KVCache {
+	if e.Qwen4 != nil {
+		e.Qwen4.ResetState()
+		return &KVCache{MaxSeq: e.Config.SeqLen}
+	}
 	kv := NewQuantizedKVCache(e.Config.NumLayers, e.Config.SeqLen, e.Config.KVDim(), kvType)
 	if e.Config.Architecture == "qwen35" {
 		ssmChannels := e.Config.SSMInnerSize + 2*e.Config.SSMGroupCount*e.Config.SSMStateSize
@@ -448,11 +513,30 @@ func (e *Engine) GenerateWithTools(prompt string, maxTokens int, params sampler.
 	e.populateStopTokens(&params)
 
 	// 1. Check Prefix / Prompt KV-Cache for instant reuse
+	// Security: When Metal GPU is active, global GPU KV buffers only hold e.gpuKVTokens.
+	// Never skip GPU prefill for prefixes not actually resident in GPU KV memory (prevents cross-request leakage).
 	var kv *KVCache
 	pos := 0
 	startPrefill := time.Now()
+	isMetal := metal.IsAvailable()
 
-	if e.PrefixCache != nil && e.Config.Architecture != "qwen35" {
+	isHybridRecurrent := e.Config.Architecture == "qwen35" || e.Config.Architecture == "qwen4_moe"
+	if e.Qwen4 != nil {
+		e.Qwen4.ResetState()
+		kv = &KVCache{MaxSeq: e.Config.SeqLen}
+	} else if isMetal {
+		gpuMatch := commonPrefixLen(e.gpuKVTokens, tokens)
+		if gpuMatch >= len(tokens) && len(tokens) > 0 {
+			gpuMatch = len(tokens) - 1
+		}
+		if gpuMatch > 0 && !isHybridRecurrent {
+			pos = gpuMatch
+		} else {
+			metal.ResetKVCache()
+			e.gpuKVTokens = nil
+		}
+		kv = e.NewKVCache()
+	} else if e.PrefixCache != nil && !isHybridRecurrent {
 		matchedLen, cachedKV := e.PrefixCache.FindLongestPrefix(tokens)
 		if matchedLen > 0 && cachedKV != nil {
 			kv = cachedKV
@@ -486,8 +570,13 @@ func (e *Engine) GenerateWithTools(prompt string, maxTokens int, params sampler.
 	}
 	prefillDur := time.Since(startPrefill)
 
-	// Cache the full prompt KV-cache state for future queries
-	if e.PrefixCache != nil && e.Config.Architecture != "qwen35" {
+	// Record resident GPU prefix (prefill only; generated tokens below will advance past len(tokens))
+	if isMetal {
+		e.gpuKVTokens = append(e.gpuKVTokens[:0], tokens...)
+	}
+
+	// Cache the full prompt KV-cache state for future CPU queries
+	if !isMetal && e.PrefixCache != nil && !isHybridRecurrent {
 		e.PrefixCache.Store(tokens, kv)
 	}
 
@@ -697,8 +786,21 @@ func (e *Engine) GenerateConsensusWithStream(prompt string, numSamples int, maxT
 	startPrefill := time.Now()
 	var baseKV *KVCache
 	pos := 0
+	isMetal := metal.IsAvailable()
 
-	if e.PrefixCache != nil && e.Config.Architecture != "qwen35" {
+	if isMetal {
+		gpuMatch := commonPrefixLen(e.gpuKVTokens, tokens)
+		if gpuMatch >= len(tokens) && len(tokens) > 0 {
+			gpuMatch = len(tokens) - 1
+		}
+		if gpuMatch > 0 && e.Config.Architecture != "qwen35" {
+			pos = gpuMatch
+		} else {
+			metal.ResetKVCache()
+			e.gpuKVTokens = nil
+		}
+		baseKV = e.NewKVCache()
+	} else if e.PrefixCache != nil && e.Config.Architecture != "qwen35" {
 		matchedLen, cachedKV := e.PrefixCache.FindLongestPrefix(tokens)
 		if matchedLen > 0 && cachedKV != nil {
 			baseKV = cachedKV
@@ -735,7 +837,11 @@ func (e *Engine) GenerateConsensusWithStream(prompt string, numSamples int, maxT
 	savedBaseLogits := make([]float32, len(baseLogits))
 	copy(savedBaseLogits, baseLogits)
 
-	if e.PrefixCache != nil && e.Config.Architecture != "qwen35" {
+	if isMetal {
+		// Invalidate GPU KV prefix after multi-branch consensus overwrites positions >= len(tokens)
+		e.gpuKVTokens = append(e.gpuKVTokens[:0], tokens...)
+	}
+	if !isMetal && e.PrefixCache != nil && e.Config.Architecture != "qwen35" {
 		e.PrefixCache.Store(tokens, baseKV)
 	}
 
@@ -814,6 +920,18 @@ func (e *Engine) GenerateConsensusWithStream(prompt string, numSamples int, maxT
 	return consensus, stats, nil
 }
 
+func commonPrefixLen(a, b []int) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
 func (e *Engine) isStopToken(tok int) bool {
 	if tok == e.Config.EosID || tok == e.Config.EotID {
 		return true
@@ -858,6 +976,32 @@ func (e *Engine) populateStopTokens(params *sampler.Params) {
 	}
 }
 
+var chatControlTokenReplacer = strings.NewReplacer(
+	"<|im_start|>", "",
+	"<|im_end|>", "",
+	"<|start_header_id|>", "",
+	"<|end_header_id|>", "",
+	"<|eot_id|>", "",
+	"<|endoftext|>", "",
+	"<｜User｜>", "",
+	"<｜Assistant｜>", "",
+	"<｜end▁of▁sentence｜>", "",
+	"<｜begin▁of▁sentence｜>", "",
+)
+
+func sanitizeChatRole(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "system", "user", "assistant":
+		return strings.ToLower(strings.TrimSpace(role))
+	default:
+		return "user"
+	}
+}
+
+func sanitizeChatContent(content string) string {
+	return strings.TrimSpace(chatControlTokenReplacer.Replace(content))
+}
+
 // FormatChat formats messages according to standard LLaMA 3, DeepSeek, or ChatML prompt templates.
 func (e *Engine) FormatChat(messages []ChatMessage) string {
 	var sb strings.Builder
@@ -865,10 +1009,12 @@ func (e *Engine) FormatChat(messages []ChatMessage) string {
 	// 1. Check DeepSeek R1 / V3
 	if _, hasDeepSeek := e.Tokenizer.TokenToID["<｜User｜>"]; hasDeepSeek {
 		for _, m := range messages {
-			if m.Role == "user" {
-				sb.WriteString(fmt.Sprintf("<｜User｜>%s\n", strings.TrimSpace(m.Content)))
-			} else if m.Role == "assistant" {
-				sb.WriteString(fmt.Sprintf("<｜Assistant｜>%s<｜end▁of▁sentence｜>\n", strings.TrimSpace(m.Content)))
+			role := sanitizeChatRole(m.Role)
+			content := sanitizeChatContent(m.Content)
+			if role == "user" || role == "system" {
+				sb.WriteString(fmt.Sprintf("<｜User｜>%s\n", content))
+			} else if role == "assistant" {
+				sb.WriteString(fmt.Sprintf("<｜Assistant｜>%s<｜end▁of▁sentence｜>\n", content))
 			}
 		}
 		sb.WriteString("<｜Assistant｜>\n<think>\n")
@@ -882,13 +1028,17 @@ func (e *Engine) FormatChat(messages []ChatMessage) string {
 
 	if isLlama3 {
 		for _, m := range messages {
-			sb.WriteString(fmt.Sprintf("<|start_header_id|>%s<|end_header_id|>\n\n%s<|eot_id|>", m.Role, strings.TrimSpace(m.Content)))
+			role := sanitizeChatRole(m.Role)
+			content := sanitizeChatContent(m.Content)
+			sb.WriteString(fmt.Sprintf("<|start_header_id|>%s<|end_header_id|>\n\n%s<|eot_id|>", role, content))
 		}
 		sb.WriteString("<|start_header_id|>assistant<|end_header_id|>\n\n")
 	} else {
 		// 3. ChatML fallback (Qwen, Yi, etc.)
 		for _, m := range messages {
-			sb.WriteString(fmt.Sprintf("<|im_start|>%s\n%s<|im_end|>\n", m.Role, strings.TrimSpace(m.Content)))
+			role := sanitizeChatRole(m.Role)
+			content := sanitizeChatContent(m.Content)
+			sb.WriteString(fmt.Sprintf("<|im_start|>%s\n%s<|im_end|>\n", role, content))
 		}
 		sb.WriteString("<|im_start|>assistant\n")
 	}

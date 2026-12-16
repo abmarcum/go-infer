@@ -37,13 +37,15 @@ int metal_alloc_qwen35_buffers(
     uint32_t max_seq
 );
 
-// Resets recurrent SSM state in GPU memory
+// Resets recurrent SSM state and KV cache in GPU memory
 void metal_reset_ssm_state(void);
+void metal_reset_kv_cache(void);
 
 // Pre-wrapped GPU Buffer Management
 typedef void* metal_buffer_t;
 metal_buffer_t metal_create_buffer(const void* ptr, size_t bytes);
 void metal_release_buffer(metal_buffer_t buf);
+int metal_read_final_xb(float* dst, uint32_t dim);
 
 // Direct Buffer GEMV and GEMM (zero runtime buffer wrapping)
 int metal_gemv_buf(int quant_type, float* y, const float* x, metal_buffer_t w_buf, uint32_t rows, uint32_t cols);
@@ -125,6 +127,39 @@ int metal_forward_qwen35(
     uint32_t slot,
     uint32_t max_seq,
     uint32_t active_context,
+    float norm_eps,
+    float rope_theta,
+    float attn_scale
+);
+
+// Single-call batched GPU-resident prefill across all Qwen 3.5 hybrid layers
+int metal_forward_qwen35_batch(
+    const float* initial_x,
+    metal_buffer_t token_embd_buf,
+    const uint32_t* token_ids,
+    uint32_t batch_size,
+    bool compute_logits,
+    float* out_logits,
+    const metal_qwen35_layer_weights_t* layers,
+    metal_buffer_t output_norm_buf,
+    metal_buffer_t output_weight_buf,
+    int output_weight_type,
+    uint32_t num_layers,
+    uint32_t dim,
+    uint32_t hidden_dim,
+    uint32_t ssm_inner,
+    uint32_t ssm_channels,
+    uint32_t ssm_state_size,
+    uint32_t ssm_groups,
+    uint32_t ssm_rank,
+    uint32_t kv_dim,
+    uint32_t vocab_size,
+    uint32_t num_heads,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    uint32_t rope_dim,
+    uint32_t start_pos,
+    uint32_t max_seq,
     float norm_eps,
     float rope_theta,
     float attn_scale

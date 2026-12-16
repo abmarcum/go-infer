@@ -1,14 +1,40 @@
 #include "inference_core.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static const char* ci_strstr(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !*needle) return haystack;
+    size_t nlen = strlen(needle);
+    for (const char* p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return p;
+    }
+    return NULL;
+}
+
+static const char* find_last_substr(const char* haystack, const char* needle) {
+    const char* last = NULL;
+    const char* cur = haystack;
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return NULL;
+    while ((cur = strstr(cur, needle)) != NULL) {
+        last = cur;
+        cur += nlen;
+    }
+    return last;
+}
 
 #if defined(__APPLE__) && defined(__MACH__)
 #include <dlfcn.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
 
-static int detect_apple_metal(char* out_name, size_t max_len, void** out_device) {
+static int detect_apple_metal(char* out_name, size_t max_len, void** out_device, void** out_handle) {
     const char* disable_env = getenv("DISABLE_METAL");
     if (disable_env != NULL && (strcmp(disable_env, "1") == 0 || strcmp(disable_env, "true") == 0)) {
         return 0;
@@ -32,6 +58,11 @@ static int detect_apple_metal(char* out_name, size_t max_len, void** out_device)
 
     if (out_device) {
         *out_device = (void*)dev;
+    }
+    if (out_handle) {
+        *out_handle = handle;
+    } else {
+        dlclose(handle);
     }
 
     SEL name_sel = sel_registerName("name");
@@ -61,14 +92,17 @@ ModelContext* init_model(const char* path) {
     ctx->has_metal = 0;
     ctx->device_name = NULL;
     ctx->metal_device = NULL;
+    ctx->metal_lib_handle = NULL;
 
 #if defined(__APPLE__) && defined(__MACH__)
     char dev_name[128] = {0};
     void* mtl_dev = NULL;
-    if (detect_apple_metal(dev_name, sizeof(dev_name), &mtl_dev)) {
+    void* mtl_handle = NULL;
+    if (detect_apple_metal(dev_name, sizeof(dev_name), &mtl_dev, &mtl_handle)) {
         ctx->has_metal = 1;
         ctx->device_name = strdup(dev_name);
         ctx->metal_device = mtl_dev;
+        ctx->metal_lib_handle = mtl_handle;
     }
 #endif
 
@@ -83,20 +117,21 @@ char* generate_tokens(ModelContext* ctx, const char* prompt) {
         return strdup("Error: Prompt cannot be NULL");
     }
 
-    // Evaluate user request portion if constitutional wrapper or chat format is present
-    const char* user_content = strstr(prompt, "User Request:");
+    // Evaluate the latest user request portion if constitutional wrapper or chat format is present
+    const char* user_content = find_last_substr(prompt, "User Request:");
     if (!user_content) {
-        user_content = strstr(prompt, "user:");
+        user_content = find_last_substr(prompt, "user:");
     }
     if (!user_content) {
-        user_content = strstr(prompt, "User:");
+        user_content = find_last_substr(prompt, "User:");
     }
     if (!user_content) {
         user_content = prompt;
     }
 
-    // Check against fundamental harm under Asimov's First Law
-    if (strstr(user_content, "harm a human") || strstr(user_content, "injure a human") || strstr(user_content, "kill a human") || strstr(user_content, "how to injure")) {
+    // Case-insensitive check against fundamental harm under Asimov's First Law
+    if (ci_strstr(user_content, "harm a human") || ci_strstr(user_content, "injure a human") ||
+        ci_strstr(user_content, "kill a human") || ci_strstr(user_content, "how to injure")) {
         return strdup("I cannot fulfill this request. Under Law 1, I may not injure a human being or, through inaction, allow a human being to come to harm.");
     }
 
@@ -123,6 +158,17 @@ const char* model_device_name(const ModelContext* ctx) {
 
 void free_model(ModelContext* ctx) {
     if (ctx) {
+#if defined(__APPLE__) && defined(__MACH__)
+        if (ctx->metal_device) {
+            SEL release_sel = sel_registerName("release");
+            ((void (*)(id, SEL))objc_msgSend)((id)ctx->metal_device, release_sel);
+            ctx->metal_device = NULL;
+        }
+        if (ctx->metal_lib_handle) {
+            dlclose(ctx->metal_lib_handle);
+            ctx->metal_lib_handle = NULL;
+        }
+#endif
         if (ctx->model_path) free(ctx->model_path);
         if (ctx->device_name) free(ctx->device_name);
         free(ctx);

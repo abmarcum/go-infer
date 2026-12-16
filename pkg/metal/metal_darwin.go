@@ -66,6 +66,17 @@ func ReleaseBuffer(buf unsafe.Pointer) {
 	}
 }
 
+// ReadFinalXB copies the GPU-resident post-RMSNorm activation vector (g_buf_xb) into dst.
+func ReadFinalXB(dst []float32) error {
+	if !IsAvailable() || len(dst) == 0 {
+		return errUnsupported
+	}
+	if ret := C.metal_read_final_xb((*C.float)(unsafe.Pointer(&dst[0])), C.uint32_t(len(dst))); ret != 0 {
+		return fmt.Errorf("metal_read_final_xb failed: %d", int(ret))
+	}
+	return nil
+}
+
 // LayerWeights holds persistent GPU buffer handles for a single transformer layer.
 type LayerWeights struct {
 	WQBuf, WKBuf, WVBuf, WOBuf          unsafe.Pointer
@@ -420,6 +431,91 @@ func ForwardQwen35(p *Qwen35TransformerParams) error {
 	return nil
 }
 
+// Qwen35BatchParams holds parameters for a single-call GPU-resident batched Qwen 3.5 prefill.
+type Qwen35BatchParams struct {
+	InitialX           []float32
+	TokenEmbdBuf       unsafe.Pointer
+	TokenIDs           []uint32
+	ComputeLogits      bool
+	OutLogits          []float32
+	PreallocatedLayers *PreallocatedQwen35Layers
+	OutputNormBuf      unsafe.Pointer
+	OutputWeightBuf    unsafe.Pointer
+	OutputWeightType   int
+	NumLayers          int
+	Dim                int
+	HiddenDim          int
+	SSMInner           int
+	SSMChannels        int
+	SSMStateSize       int
+	SSMGroups          int
+	SSMRank            int
+	KVDim              int
+	VocabSize          int
+	NumHeads           int
+	NumKVHeads         int
+	HeadDim            int
+	RopeDim            int
+	StartPos           int
+	MaxSeq             int
+	NormEps            float32
+	RopeTheta          float32
+	AttnScale          float32
+}
+
+// ForwardQwen35Batch executes a full GPU-resident batched prefill for Qwen 3.5.
+func ForwardQwen35Batch(p *Qwen35BatchParams) error {
+	if !IsAvailable() || p == nil || len(p.TokenIDs) == 0 {
+		return errUnsupported
+	}
+	if p.PreallocatedLayers == nil || p.PreallocatedLayers.ptr == nil || p.OutputNormBuf == nil || p.OutputWeightBuf == nil {
+		return errUnsupported
+	}
+	var initialXPtr *C.float
+	if len(p.InitialX) > 0 {
+		initialXPtr = (*C.float)(&p.InitialX[0])
+	}
+	var logitsPtr *C.float
+	if p.ComputeLogits && len(p.OutLogits) > 0 {
+		logitsPtr = (*C.float)(&p.OutLogits[0])
+	}
+	ret := C.metal_forward_qwen35_batch(
+		initialXPtr,
+		C.metal_buffer_t(p.TokenEmbdBuf),
+		(*C.uint32_t)(unsafe.Pointer(&p.TokenIDs[0])),
+		C.uint32_t(len(p.TokenIDs)),
+		C.bool(p.ComputeLogits),
+		logitsPtr,
+		(*C.metal_qwen35_layer_weights_t)(p.PreallocatedLayers.ptr),
+		C.metal_buffer_t(p.OutputNormBuf),
+		C.metal_buffer_t(p.OutputWeightBuf),
+		C.int(p.OutputWeightType),
+		C.uint32_t(p.NumLayers),
+		C.uint32_t(p.Dim),
+		C.uint32_t(p.HiddenDim),
+		C.uint32_t(p.SSMInner),
+		C.uint32_t(p.SSMChannels),
+		C.uint32_t(p.SSMStateSize),
+		C.uint32_t(p.SSMGroups),
+		C.uint32_t(p.SSMRank),
+		C.uint32_t(p.KVDim),
+		C.uint32_t(p.VocabSize),
+		C.uint32_t(p.NumHeads),
+		C.uint32_t(p.NumKVHeads),
+		C.uint32_t(p.HeadDim),
+		C.uint32_t(p.RopeDim),
+		C.uint32_t(p.StartPos),
+		C.uint32_t(p.MaxSeq),
+		C.float(p.NormEps),
+		C.float(p.RopeTheta),
+		C.float(p.AttnScale),
+	)
+	if ret != 0 {
+		return fmt.Errorf("metal_forward_qwen35_batch failed: %d", int(ret))
+	}
+	return nil
+}
+
 // AllocQwen35Buffers pre-allocates permanent GPU buffers for Qwen 3.5 hybrid architecture.
 func AllocQwen35Buffers(dim, hiddenDim, ssmInner, ssmChannels, ssmRank, ssmStateSize, kvDim, vocabSize, numLayers, maxSeq int) error {
 	ret := C.metal_alloc_qwen35_buffers(
@@ -444,6 +540,13 @@ func AllocQwen35Buffers(dim, hiddenDim, ssmInner, ssmChannels, ssmRank, ssmState
 func ResetSSMState() {
 	if IsAvailable() {
 		C.metal_reset_ssm_state()
+	}
+}
+
+// ResetKVCache zeroes the GPU-resident K and V cache buffers to prevent cross-request leakage.
+func ResetKVCache() {
+	if IsAvailable() {
+		C.metal_reset_kv_cache()
 	}
 }
 

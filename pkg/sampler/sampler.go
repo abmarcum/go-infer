@@ -49,7 +49,7 @@ func SampleToken(logits []float32, history []int, params Params) int {
 		ApplyReasoningGrammarMask(logits, params.Vocab, params.ReasoningValidator)
 	}
 
-	// 1. Repetition Penalty (applied once per unique token within sliding window)
+	// 1. Repetition Penalty (applied once per unique token within sliding window, zero heap allocations for window <= 128)
 	if params.RepPenalty != 1.0 && params.RepPenalty > 0 && len(history) > 0 {
 		window := history
 		windowSize := params.RepWindow
@@ -60,24 +60,50 @@ func SampleToken(logits []float32, history []int, params Params) int {
 			window = window[len(window)-windowSize:]
 		}
 
-		stopSet := make(map[int]bool, len(params.StopTokens))
-		for _, st := range params.StopTokens {
-			stopSet[st] = true
+		isStop := func(tok int) bool {
+			for _, st := range params.StopTokens {
+				if tok == st {
+					return true
+				}
+			}
+			return false
 		}
 
-		seen := make(map[int]bool, len(window))
+		var seenStack [128]int
+		seenSlice := seenStack[:0]
+		var seenMap map[int]struct{}
+		useMap := len(window) > len(seenStack)
+		if useMap {
+			seenMap = make(map[int]struct{}, len(window))
+		}
+
 		for _, tok := range window {
-			if seen[tok] || stopSet[tok] {
+			if tok < 0 || tok >= len(logits) || isStop(tok) {
 				continue
 			}
-			seen[tok] = true
-
-			if tok >= 0 && tok < len(logits) {
-				if logits[tok] < 0 {
-					logits[tok] *= params.RepPenalty
-				} else {
-					logits[tok] /= params.RepPenalty
+			if useMap {
+				if _, dup := seenMap[tok]; dup {
+					continue
 				}
+				seenMap[tok] = struct{}{}
+			} else {
+				dup := false
+				for _, s := range seenSlice {
+					if s == tok {
+						dup = true
+						break
+					}
+				}
+				if dup {
+					continue
+				}
+				seenSlice = append(seenSlice, tok)
+			}
+
+			if logits[tok] < 0 {
+				logits[tok] *= params.RepPenalty
+			} else {
+				logits[tok] /= params.RepPenalty
 			}
 		}
 	}
@@ -172,12 +198,12 @@ func SampleToken(logits []float32, history []int, params Params) int {
 		normSum += pr
 	}
 
-	rng := params.Rand
-	if rng == nil {
-		rng = rand.New(rand.NewSource(time.Now().UnixNano()))
+	var r float32
+	if params.Rand != nil {
+		r = params.Rand.Float32() * normSum
+	} else {
+		r = rand.Float32() * normSum
 	}
-
-	r := rng.Float32() * normSum
 	var acc float32
 	for i, pr := range probs {
 		acc += pr

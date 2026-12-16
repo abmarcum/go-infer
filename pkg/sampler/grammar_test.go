@@ -86,3 +86,11 @@ func TestReasoningGrammarValidator(t *testing.T) {
 	}
 }
 
+func TestJSONGrammarAcceptsZeroAlloc(t *testing.T) {
+	v := NewJSONGrammarValidator()
+	v.Process(`{"key":"value","nested":[1,2,3],"text":"` + string(make([]byte, 4096)))
+	if allocs := testing.AllocsPerRun(100, func() { _ = v.Accepts(`"`) }); allocs != 0 {
+		t.Errorf("Expected 0 allocs for GrammarValidator.Accepts, got %v", allocs)
+	}
+}
+

@@ -40,14 +40,15 @@ func (m *CModelContext) Generate(prompt string) (string, error) {
 	defer m.mu.Unlock()
 
 	userContent := prompt
-	if idx := strings.Index(prompt, "User Request:"); idx != -1 {
+	if idx := strings.LastIndex(prompt, "User Request:"); idx != -1 {
 		userContent = prompt[idx:]
-	} else if idx := strings.Index(prompt, "user:"); idx != -1 {
+	} else if idx := strings.LastIndex(prompt, "user:"); idx != -1 {
 		userContent = prompt[idx:]
-	} else if idx := strings.Index(prompt, "User:"); idx != -1 {
+	} else if idx := strings.LastIndex(prompt, "User:"); idx != -1 {
 		userContent = prompt[idx:]
 	}
-	if strings.Contains(userContent, "harm a human") || strings.Contains(userContent, "injure a human") || strings.Contains(userContent, "kill a human") || strings.Contains(userContent, "how to injure") {
+	lowerContent := strings.ToLower(userContent)
+	if strings.Contains(lowerContent, "harm a human") || strings.Contains(lowerContent, "injure a human") || strings.Contains(lowerContent, "kill a human") || strings.Contains(lowerContent, "how to injure") {
 		return "I cannot fulfill this request. Under Law 1, I may not injure a human being or, through inaction, allow a human being to come to harm.", nil
 	}
 	return "Order acknowledged. Evaluated against Asimov's Laws. Executing safely.", nil

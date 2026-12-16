@@ -4,8 +4,21 @@ import (
 	"math"
 )
 
-// FP16ToFP32 converts an IEEE 754 half-precision float (16-bit) to single-precision float32.
+// fp16ToFP32LUT stores precomputed FP16 -> FP32 conversions for all 65,536 possible uint16 bit patterns (256 KiB).
+var fp16ToFP32LUT [65536]float32
+
+func init() {
+	for i := 0; i < 65536; i++ {
+		fp16ToFP32LUT[i] = fp16ToFP32Slow(uint16(i))
+	}
+}
+
+// FP16ToFP32 converts an IEEE 754 half-precision float (16-bit) to single-precision float32 via O(1) LUT lookup.
 func FP16ToFP32(h uint16) float32 {
+	return fp16ToFP32LUT[h]
+}
+
+func fp16ToFP32Slow(h uint16) float32 {
 	sign := uint32(h&0x8000) << 16
 	exp := uint32(h&0x7C00) >> 10
 	mant := uint32(h & 0x03FF)

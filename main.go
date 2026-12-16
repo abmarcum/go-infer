@@ -2,8 +2,10 @@ package main
 
 import (
 	"bufio"
-	"flag"
+	"context"
 	_ "embed"
+	"errors"
+	"flag"
 	"fmt"
 	"go-inference/pkg/downloader"
 	"go-inference/pkg/engine"
@@ -13,10 +15,14 @@ import (
 	"go-inference/pkg/sampler"
 	"go-inference/pkg/server"
 	"log"
+	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
+	"time"
 )
 
 //go:embed VERSION
@@ -55,6 +61,13 @@ func main() {
 		constitutionPath    string
 		guardrailsRulesPath string
 		personasPath        string
+		tlsCertFile         string
+		tlsKeyFile          string
+		tlsClientCA         string
+		rateLimitRPS        float64
+		rateLimitBurst      int
+		queueTimeout        time.Duration
+		sseHeartbeat        time.Duration
 	)
 
 	flag.BoolVar(&printVersion, "version", false, "Print version information and exit")
@@ -62,8 +75,15 @@ func main() {
 	flag.StringVar(&modelPath, "model", "", "Path to GGUF model file or Ollama model blob")
 	flag.StringVar(&promptText, "prompt", "", "Prompt text to generate completion for")
 	flag.StringVar(&serveAddr, "serve", "", "Start HTTP OpenAI & Ollama compatible server on address (e.g. :8080)")
-	flag.StringVar(&corsOrigin, "cors-origin", "*", "Allowed CORS origin header for HTTP API")
+	flag.StringVar(&corsOrigin, "cors-origin", "", "Allowed CORS origin header for HTTP API (disabled by default)")
 	flag.StringVar(&apiKey, "api-key", "", "API key required for authenticating requests via Bearer token (or set GO_INFER_API_KEY)")
+	flag.StringVar(&tlsCertFile, "tls-cert", "", "Path to TLS server certificate PEM (enables HTTPS + HTTP/2)")
+	flag.StringVar(&tlsKeyFile, "tls-key", "", "Path to TLS server private key PEM")
+	flag.StringVar(&tlsClientCA, "tls-client-ca", "", "Path to client CA certificate bundle PEM (enables mTLS)")
+	flag.Float64Var(&rateLimitRPS, "rate-limit-rps", 0, "Per-client token-bucket rate limit in requests/sec (0 = unlimited)")
+	flag.IntVar(&rateLimitBurst, "rate-limit-burst", 0, "Per-client rate limit burst size (defaults to ceil(rate-limit-rps))")
+	flag.DurationVar(&queueTimeout, "queue-timeout", 0, "Max wait time in engine queue before returning 503 (e.g. 30s; 0 = unlimited)")
+	flag.DurationVar(&sseHeartbeat, "sse-heartbeat", 15*time.Second, "SSE keep-alive heartbeat interval during long prefills")
 	flag.StringVar(&guardrailsRulesPath, "guardrails-rules", "", "Path to custom guardrails rules text file (e.g. configs/guardrails.txt)")
 	flag.StringVar(&constitutionPath, "constitution", "", "Path to custom constitution file for guardrails (alias for --guardrails-rules)")
 	flag.StringVar(&personasPath, "personas", "", "Path to runtime UI personas configuration file (JSON or formatted text, e.g. configs/personas.json)")
@@ -132,15 +152,10 @@ func main() {
 		apiKey = os.Getenv("GO_INFER_API_KEY")
 	}
 
-	// 1. Runtime Guardrails Rules file loading
+	// 1. Runtime Guardrails Rules file loading (only when explicitly configured; defaults are embedded)
 	rulesPath := guardrailsRulesPath
 	if rulesPath == "" {
 		rulesPath = constitutionPath
-	}
-	if rulesPath == "" {
-		if _, err := os.Stat("configs/guardrails.txt"); err == nil {
-			rulesPath = "configs/guardrails.txt"
-		}
 	}
 	if rulesPath != "" {
 		laws, err := guardrails.LoadConstitutionFromFile(rulesPath)
@@ -148,21 +163,12 @@ func main() {
 			log.Fatalf("Failed to load guardrails rules from %s: %v", rulesPath, err)
 		}
 		log.Printf("Loaded runtime guardrails rules (%d rules) from: %s", len(laws), rulesPath)
-		if guardrailsRulesPath != "" || constitutionPath != "" {
-			enableGuardrails = true
-		}
+		enableGuardrails = true
 	}
 
-	// 2. Runtime UI Personas file loading
+	// 2. Runtime UI Personas file loading (only when explicitly configured; defaults are embedded)
 	var loadedPersonas []server.Persona
 	pPath := personasPath
-	if pPath == "" {
-		if _, err := os.Stat("configs/personas.json"); err == nil {
-			pPath = "configs/personas.json"
-		} else if _, err := os.Stat("configs/personas.txt"); err == nil {
-			pPath = "configs/personas.txt"
-		}
-	}
 	if pPath != "" {
 		pList, err := server.LoadPersonasFromFile(pPath)
 		if err != nil {
@@ -211,6 +217,13 @@ func main() {
 			srv := server.NewServer(nil, filepath.Base(modelPath), serveAddr)
 			srv.CORSOrigin = corsOrigin
 			srv.APIKey = apiKey
+			srv.TLSCertFile = tlsCertFile
+			srv.TLSKeyFile = tlsKeyFile
+			srv.TLSClientCA = tlsClientCA
+			srv.RateLimitRPS = rateLimitRPS
+			srv.RateLimitBurst = rateLimitBurst
+			srv.QueueTimeout = queueTimeout
+			srv.SSEHeartbeatInterval = sseHeartbeat
 			srv.EnableGuardrails = enableGuardrails
 			srv.DistMode = distMode
 			srv.DraftServer = draftServer
@@ -236,7 +249,7 @@ func main() {
 				fmt.Println("🛡️ Asimov Guardrails active on C-Core server")
 			}
 			fmt.Printf("🚀 Hybrid C+Go Inference Engine running on %s...\n", serveAddr)
-			if err := srv.Start(); err != nil {
+			if err := runServerWithGracefulShutdown(srv); err != nil {
 				log.Fatalf("Server error: %v", err)
 			}
 			return
@@ -285,6 +298,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to load model: %v", err)
 	}
+	eng.SetKVType(kvType)
 	defer eng.Close()
 
 	log.Printf("Model initialized successfully:")
@@ -293,7 +307,7 @@ func main() {
 	log.Printf("  • Vocabulary:   %d tokens (BOS=%d, EOS=%d, EOT=%d)", eng.Config.VocabSize, eng.Config.BosID, eng.Config.EosID, eng.Config.EotID)
 	log.Printf("  • Context:      %d tokens max context", eng.Config.SeqLen)
 	log.Printf("  • Threads:      %d CPU workers", numThreads)
-	if metal.IsAvailable() {
+	if metal.IsAvailable() || metal.IsQwen4Available() {
 		log.Printf("  • GPU Backend:  Apple Metal (Accelerated)")
 	} else {
 		log.Printf("  • GPU Backend:  Disabled (CPU Software)")
@@ -305,6 +319,13 @@ func main() {
 		srv := server.NewServer(eng, modelName, serveAddr)
 		srv.CORSOrigin = corsOrigin
 		srv.APIKey = apiKey
+		srv.TLSCertFile = tlsCertFile
+		srv.TLSKeyFile = tlsKeyFile
+		srv.TLSClientCA = tlsClientCA
+		srv.RateLimitRPS = rateLimitRPS
+		srv.RateLimitBurst = rateLimitBurst
+		srv.QueueTimeout = queueTimeout
+		srv.SSEHeartbeatInterval = sseHeartbeat
 		srv.EnableGuardrails = enableGuardrails
 		srv.DistMode = distMode
 		srv.DraftServer = draftServer
@@ -326,7 +347,7 @@ func main() {
 		if enableGuardrails {
 			fmt.Println("🛡️ Asimov Guardrails active on HTTP server (/v1/generate, /v1/chat/completions, /api/generate)")
 		}
-		if err := srv.Start(); err != nil {
+		if err := runServerWithGracefulShutdown(srv); err != nil {
 			log.Fatalf("Server error: %v", err)
 		}
 		return
@@ -541,5 +562,35 @@ func runCCoreInteractiveREPL(cModel *CModelContext) {
 			fmt.Println(resp.Output)
 		}
 		fmt.Printf("[%d ms latency]\n", resp.LatencyMs)
+	}
+}
+
+func runServerWithGracefulShutdown(srv *server.Server) error {
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Start()
+	}()
+
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-sigCtx.Done():
+		log.Println("Shutdown signal received; draining active HTTP requests...")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			return fmt.Errorf("graceful shutdown: %w", err)
+		}
+		err := <-errCh
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
 	}
 }

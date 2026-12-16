@@ -1,20 +1,146 @@
 package engine
 
 import (
+	"container/list"
 	"sync"
 )
 
-// PrefixCache stores reusable KV-cache states indexed by token prefixes.
-type PrefixCache struct {
-	mu      sync.RWMutex
-	entries map[string]*KVCacheEntry
-	maxSize int
+// compactKVSnapshot stores only the populated [0, len) prefix slots of a KVCache
+// instead of full MaxSeq capacity, cutting PrefixCache memory consumption dramatically.
+type compactKVSnapshot struct {
+	Type    KVCacheType
+	MaxSeq  int
+	KVDim   int
+	Slots   int
+	Key     [][]float32
+	Value   [][]float32
+	KeyQ8   [][]byte
+	ValueQ8 [][]byte
+	KeyQ4   [][]byte
+	ValueQ4 [][]byte
 }
 
-// KVCacheEntry holds a cached KV-cache state and its associated token sequence.
+func captureKVSnapshot(src *KVCache, slots int) *compactKVSnapshot {
+	if src == nil || slots <= 0 {
+		return nil
+	}
+	if slots > src.MaxSeq {
+		slots = src.MaxSeq
+	}
+	snap := &compactKVSnapshot{
+		Type:   src.Type,
+		MaxSeq: src.MaxSeq,
+		KVDim:  src.KVDim,
+		Slots:  slots,
+	}
+
+	switch src.Type {
+	case KVTypeQ8_0:
+		numLayers := len(src.KeyQ8)
+		bytesPerVec := ((src.KVDim + 31) / 32) * 34
+		nBytes := slots * bytesPerVec
+		snap.KeyQ8 = make([][]byte, numLayers)
+		snap.ValueQ8 = make([][]byte, numLayers)
+		for l := 0; l < numLayers; l++ {
+			c := nBytes
+			if c > len(src.KeyQ8[l]) {
+				c = len(src.KeyQ8[l])
+			}
+			snap.KeyQ8[l] = make([]byte, c)
+			snap.ValueQ8[l] = make([]byte, c)
+			copy(snap.KeyQ8[l], src.KeyQ8[l][:c])
+			copy(snap.ValueQ8[l], src.ValueQ8[l][:c])
+		}
+	case KVTypeQ4_0:
+		numLayers := len(src.KeyQ4)
+		bytesPerVec := ((src.KVDim + 31) / 32) * 18
+		nBytes := slots * bytesPerVec
+		snap.KeyQ4 = make([][]byte, numLayers)
+		snap.ValueQ4 = make([][]byte, numLayers)
+		for l := 0; l < numLayers; l++ {
+			c := nBytes
+			if c > len(src.KeyQ4[l]) {
+				c = len(src.KeyQ4[l])
+			}
+			snap.KeyQ4[l] = make([]byte, c)
+			snap.ValueQ4[l] = make([]byte, c)
+			copy(snap.KeyQ4[l], src.KeyQ4[l][:c])
+			copy(snap.ValueQ4[l], src.ValueQ4[l][:c])
+		}
+	default:
+		numLayers := len(src.Key)
+		nFloats := slots * src.KVDim
+		snap.Key = make([][]float32, numLayers)
+		snap.Value = make([][]float32, numLayers)
+		for l := 0; l < numLayers; l++ {
+			c := nFloats
+			if c > len(src.Key[l]) {
+				c = len(src.Key[l])
+			}
+			snap.Key[l] = make([]float32, c)
+			snap.Value[l] = make([]float32, c)
+			copy(snap.Key[l], src.Key[l][:c])
+			copy(snap.Value[l], src.Value[l][:c])
+		}
+	}
+	return snap
+}
+
+func (s *compactKVSnapshot) restoreToKVCache() *KVCache {
+	if s == nil {
+		return nil
+	}
+	numLayers := len(s.Key)
+	if numLayers == 0 {
+		numLayers = len(s.KeyQ8)
+	}
+	if numLayers == 0 {
+		numLayers = len(s.KeyQ4)
+	}
+	dst := NewQuantizedKVCache(numLayers, s.MaxSeq, s.KVDim, s.Type)
+	dst.CurPos = s.Slots
+
+	switch s.Type {
+	case KVTypeQ8_0:
+		for l := 0; l < numLayers; l++ {
+			copy(dst.KeyQ8[l], s.KeyQ8[l])
+			copy(dst.ValueQ8[l], s.ValueQ8[l])
+		}
+	case KVTypeQ4_0:
+		for l := 0; l < numLayers; l++ {
+			copy(dst.KeyQ4[l], s.KeyQ4[l])
+			copy(dst.ValueQ4[l], s.ValueQ4[l])
+		}
+	default:
+		for l := 0; l < numLayers; l++ {
+			copy(dst.Key[l], s.Key[l])
+			copy(dst.Value[l], s.Value[l])
+		}
+	}
+	return dst
+}
+
+type trieNode struct {
+	children map[int]*trieNode
+	parent   *trieNode
+	token    int
+	entry    *KVCacheEntry
+}
+
+// KVCacheEntry holds a cached compact KV-cache snapshot and its associated token sequence.
 type KVCacheEntry struct {
-	Tokens []int
-	KV     *KVCache
+	Tokens   []int
+	snapshot *compactKVSnapshot
+	node     *trieNode
+	lruElem  *list.Element
+}
+
+// PrefixCache stores reusable KV-cache states in a token trie with O(N) zero-alloc lookup and LRU eviction.
+type PrefixCache struct {
+	mu      sync.Mutex
+	root    *trieNode
+	lru     *list.List
+	maxSize int
 }
 
 // NewPrefixCache creates a thread-safe prefix cache with a maximum entry capacity.
@@ -23,128 +149,110 @@ func NewPrefixCache(maxSize int) *PrefixCache {
 		maxSize = 32
 	}
 	return &PrefixCache{
-		entries: make(map[string]*KVCacheEntry),
+		root:    &trieNode{children: make(map[int]*trieNode)},
+		lru:     list.New(),
 		maxSize: maxSize,
 	}
 }
 
-// tokensKey serializes a token slice into a string lookup key.
-func tokensKey(tokens []int) string {
-	var sb stringsBuilder
-	for i, t := range tokens {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		sb.WriteInt(t)
-	}
-	return sb.String()
-}
-
-type stringsBuilder struct {
-	buf []byte
-}
-
-func (sb *stringsBuilder) WriteByte(b byte) error {
-	sb.buf = append(sb.buf, b)
-	return nil
-}
-
-func (sb *stringsBuilder) WriteInt(n int) {
-	if n == 0 {
-		sb.buf = append(sb.buf, '0')
-		return
-	}
-	if n < 0 {
-		sb.buf = append(sb.buf, '-')
-		n = -n
-	}
-	var digits [20]byte
-	idx := len(digits)
-	for n > 0 {
-		idx--
-		digits[idx] = byte('0' + (n % 10))
-		n /= 10
-	}
-	sb.buf = append(sb.buf, digits[idx:]...)
-}
-
-func (sb *stringsBuilder) String() string {
-	return string(sb.buf)
-}
-
-// FindLongestPrefix searches the cache for the longest matching token prefix.
-// Returns the matched length, the cached KVCache copy, or 0 if no match exists.
+// FindLongestPrefix searches the token trie in O(N) time for the longest matching cached prefix.
+// Returns the matched length and a freshly restored KVCache copy, or (0, nil) on miss.
 func (pc *PrefixCache) FindLongestPrefix(tokens []int) (int, *KVCache) {
-	if pc == nil || len(tokens) == 0 {
+	if pc == nil || len(tokens) < 2 {
 		return 0, nil
 	}
 
-	pc.mu.RLock()
-	defer pc.mu.RUnlock()
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
 
-	for l := len(tokens) - 1; l >= 1; l-- {
-		key := tokensKey(tokens[:l])
-		if entry, exists := pc.entries[key]; exists {
-			// Deep copy the cached KV state up to prefix length
-			clonedKV := cloneKVCachePrefix(entry.KV, l)
-			return l, clonedKV
+	cur := pc.root
+	var bestEntry *KVCacheEntry
+	bestLen := 0
+
+	// Walk strict prefixes tokens[:1] .. tokens[:len(tokens)-1]
+	limit := len(tokens) - 1
+	for i := 0; i < limit; i++ {
+		next, ok := cur.children[tokens[i]]
+		if !ok {
+			break
+		}
+		cur = next
+		if cur.entry != nil {
+			bestEntry = cur.entry
+			bestLen = i + 1
 		}
 	}
 
-	return 0, nil
+	if bestEntry == nil || bestEntry.snapshot == nil {
+		return 0, nil
+	}
+
+	pc.lru.MoveToFront(bestEntry.lruElem)
+	return bestLen, bestEntry.snapshot.restoreToKVCache()
 }
 
-// Store inserts a completed prompt's KV-cache into the prefix cache.
+// Store inserts a completed prompt's compact KV-cache snapshot into the prefix trie.
 func (pc *PrefixCache) Store(tokens []int, kv *KVCache) {
 	if pc == nil || len(tokens) < 4 || kv == nil {
+		return
+	}
+
+	snap := captureKVSnapshot(kv, len(tokens))
+	if snap == nil {
 		return
 	}
 
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 
-	// Simple eviction if exceeding capacity
-	if len(pc.entries) >= pc.maxSize {
-		for k := range pc.entries {
-			delete(pc.entries, k)
+	cur := pc.root
+	for _, tok := range tokens {
+		if cur.children == nil {
+			cur.children = make(map[int]*trieNode)
+		}
+		next, ok := cur.children[tok]
+		if !ok {
+			next = &trieNode{parent: cur, token: tok}
+			cur.children[tok] = next
+		}
+		cur = next
+	}
+
+	if cur.entry != nil {
+		cur.entry.snapshot = snap
+		pc.lru.MoveToFront(cur.entry.lruElem)
+		return
+	}
+
+	// Evict least-recently-used entry if at capacity
+	for pc.lru.Len() >= pc.maxSize {
+		oldest := pc.lru.Back()
+		if oldest == nil {
 			break
 		}
+		pc.lru.Remove(oldest)
+		evicted := oldest.Value.(*KVCacheEntry)
+		if evicted.node != nil {
+			evicted.node.entry = nil
+			pc.pruneEmptyNodes(evicted.node)
+		}
 	}
 
-	key := tokensKey(tokens)
-	pc.entries[key] = &KVCacheEntry{
-		Tokens: append([]int{}, tokens...),
-		KV:     cloneKVCachePrefix(kv, len(tokens)),
+	entry := &KVCacheEntry{
+		Tokens:   append([]int(nil), tokens...),
+		snapshot: snap,
+		node:     cur,
 	}
+	entry.lruElem = pc.lru.PushFront(entry)
+	cur.entry = entry
 }
 
-// cloneKVCachePrefix creates a deep copy of a KV cache up to prefixLen slots.
-func cloneKVCachePrefix(src *KVCache, prefixLen int) *KVCache {
-	if src == nil {
-		return nil
-	}
-	numLayers := len(src.Key)
-	if numLayers == 0 {
-		numLayers = len(src.KeyQ8)
-	}
-	if numLayers == 0 {
-		numLayers = len(src.KeyQ4)
-	}
-	dst := NewQuantizedKVCache(numLayers, src.MaxSeq, src.KVDim, src.Type)
-
-	for l := 0; l < numLayers; l++ {
-		if len(src.Key) > l {
-			copy(dst.Key[l], src.Key[l])
-			copy(dst.Value[l], src.Value[l])
+func (pc *PrefixCache) pruneEmptyNodes(node *trieNode) {
+	for node != nil && node != pc.root && node.entry == nil && len(node.children) == 0 {
+		parent := node.parent
+		if parent != nil {
+			delete(parent.children, node.token)
 		}
-		if len(src.KeyQ8) > l {
-			copy(dst.KeyQ8[l], src.KeyQ8[l])
-			copy(dst.ValueQ8[l], src.ValueQ8[l])
-		}
-		if len(src.KeyQ4) > l {
-			copy(dst.KeyQ4[l], src.KeyQ4[l])
-			copy(dst.ValueQ4[l], src.ValueQ4[l])
-		}
+		node = parent
 	}
-	return dst
 }

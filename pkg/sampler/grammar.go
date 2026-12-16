@@ -49,10 +49,96 @@ func (g *GrammarValidator) Clone() *GrammarValidator {
 	return clone
 }
 
-// Accepts checks if appending tokenStr keeps the JSON state valid.
+// Accepts checks if appending tokenStr keeps the JSON state valid with zero heap allocations.
 func (g *GrammarValidator) Accepts(tokenStr string) bool {
-	temp := g.Clone()
-	return temp.Process(tokenStr)
+	state := g.State
+	braceDepth := g.BraceDepth
+	bracketDepth := g.BracketDepth
+	inString := g.InString
+	escapeNext := g.EscapeNext
+
+	for _, r := range tokenStr {
+		if escapeNext {
+			escapeNext = false
+			continue
+		}
+		if r == '\\' && inString {
+			escapeNext = true
+			continue
+		}
+		if r == '"' {
+			inString = !inString
+			if !inString {
+				if state == JSONStateKey {
+					state = JSONStateColon
+				} else if state == JSONStateValue || state == JSONStateInString {
+					state = JSONStateCommaOrClose
+				}
+			} else {
+				if state == JSONStateInObject {
+					state = JSONStateKey
+				} else if state == JSONStateValue {
+					state = JSONStateInString
+				}
+			}
+			continue
+		}
+		if inString {
+			continue
+		}
+		if unicode.IsSpace(r) {
+			continue
+		}
+		switch r {
+		case '{':
+			braceDepth++
+			state = JSONStateInObject
+		case '}':
+			if braceDepth <= 0 {
+				return false
+			}
+			braceDepth--
+			if braceDepth == 0 && bracketDepth == 0 {
+				state = JSONStateDone
+			} else {
+				state = JSONStateCommaOrClose
+			}
+		case '[':
+			bracketDepth++
+			state = JSONStateValue
+		case ']':
+			if bracketDepth <= 0 {
+				return false
+			}
+			bracketDepth--
+			if braceDepth == 0 && bracketDepth == 0 {
+				state = JSONStateDone
+			} else {
+				state = JSONStateCommaOrClose
+			}
+		case ':':
+			if state != JSONStateColon {
+				return false
+			}
+			state = JSONStateValue
+		case ',':
+			if state != JSONStateCommaOrClose {
+				return false
+			}
+			if braceDepth > 0 {
+				state = JSONStateInObject
+			} else {
+				state = JSONStateValue
+			}
+		default:
+			if state == JSONStateStart {
+				return false
+			} else if state == JSONStateInObject && r != '"' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Process updates the grammar state machine with incoming characters.
@@ -184,9 +270,10 @@ const (
 
 // ReasoningGrammarValidator enforces structured thinking tags (<think>...</think>) before solution generation.
 type ReasoningGrammarValidator struct {
-	State       ReasoningState
-	Buffer      strings.Builder
-	MinThinkLen int // Minimum characters of reasoning required before closing </think>
+	State         ReasoningState
+	Buffer        strings.Builder
+	MinThinkLen   int // Minimum characters of reasoning required before closing </think>
+	thinkStartEnd int // Byte offset right after opening "<think>"
 }
 
 // NewReasoningGrammarValidator creates a validator enforcing reasoning steps.
@@ -200,17 +287,42 @@ func NewReasoningGrammarValidator(minThinkLen int) *ReasoningGrammarValidator {
 // Clone creates an independent copy of the reasoning validator.
 func (r *ReasoningGrammarValidator) Clone() *ReasoningGrammarValidator {
 	clone := &ReasoningGrammarValidator{
-		State:       r.State,
-		MinThinkLen: r.MinThinkLen,
+		State:         r.State,
+		MinThinkLen:   r.MinThinkLen,
+		thinkStartEnd: r.thinkStartEnd,
 	}
 	clone.Buffer.WriteString(r.Buffer.String())
 	return clone
 }
 
-// Accepts checks if appending tokenStr keeps the reasoning state valid.
+// Accepts checks if appending tokenStr keeps the reasoning state valid without copying the full history buffer.
 func (r *ReasoningGrammarValidator) Accepts(tokenStr string) bool {
-	temp := r.Clone()
-	return temp.Process(tokenStr)
+	switch r.State {
+	case ReasoningStateAnswer:
+		return !strings.Contains(tokenStr, "<think>")
+
+	case ReasoningStateThinking:
+		// Only inspect the tail window large enough to detect a split "</think>" tag
+		cur := r.Buffer.String()
+		const tailMax = 16
+		tail := cur
+		if len(tail) > tailMax {
+			tail = tail[len(tail)-tailMax:]
+		}
+		window := tail + tokenStr
+		if relIdx := strings.Index(window, "</think>"); relIdx != -1 {
+			endIdx := len(cur) - len(tail) + relIdx
+			if endIdx-r.thinkStartEnd < r.MinThinkLen {
+				return false
+			}
+		}
+		return true
+
+	case ReasoningStateStart:
+		trimmed := strings.TrimSpace(r.Buffer.String() + tokenStr)
+		return strings.HasPrefix("<think>", trimmed) || strings.HasPrefix(trimmed, "<think>")
+	}
+	return true
 }
 
 // Process updates the reasoning state machine with incoming characters.
@@ -222,21 +334,17 @@ func (r *ReasoningGrammarValidator) Process(tokenStr string) bool {
 	case ReasoningStateStart:
 		trimmed := strings.TrimSpace(curText)
 		if strings.HasPrefix("<think>", trimmed) || strings.HasPrefix(trimmed, "<think>") {
-			if strings.Contains(curText, "<think>") {
+			if idx := strings.Index(curText, "<think>"); idx != -1 {
+				r.thinkStartEnd = idx + len("<think>")
 				r.State = ReasoningStateThinking
 			}
 			return true
 		}
-		// If it starts with non-think text, only allow if not strictly enforcing <think>
 		return false
 
 	case ReasoningStateThinking:
-		// Check for closing </think>
-		if strings.Contains(curText, "</think>") {
-			// Enforce minThinkLen
-			startIdx := strings.Index(curText, "<think>") + len("<think>")
-			endIdx := strings.Index(curText, "</think>")
-			if endIdx-startIdx < r.MinThinkLen {
+		if idx := strings.Index(curText[r.thinkStartEnd:], "</think>"); idx != -1 {
+			if idx < r.MinThinkLen {
 				return false // Closed think tag too early!
 			}
 			r.State = ReasoningStateAnswer
@@ -244,7 +352,6 @@ func (r *ReasoningGrammarValidator) Process(tokenStr string) bool {
 		return true
 
 	case ReasoningStateAnswer:
-		// In answer phase, cannot re-enter thinking
 		if strings.Contains(tokenStr, "<think>") {
 			return false
 		}

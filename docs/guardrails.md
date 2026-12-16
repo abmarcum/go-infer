@@ -32,12 +32,14 @@ The inference pipeline enforces safety through a four-layer defense architecture
 ## 2. Multi-Layer Defense Overview
 
 ### Layer 1: Final User Boundary Validation & Anti-Evasion Hardening
-Implemented in [`pkg/guardrails/guardrails.go`](file:///Users/andrewmarcum/git/go-infer/pkg/guardrails/guardrails.go):
+Implemented in [`pkg/guardrails/guardrails.go`](../pkg/guardrails/guardrails.go):
 - **Empty Prompt Check**: Rejects empty, whitespace-only, or malformed input payloads.
-- **Normalization & Anti-Evasion**:
-  - **Unicode Homoglyphs**: Normalizes Cyrillic lookalikes (`а` -> `a`, `о` -> `o`, `е` -> `e`, `і` -> `i`) to counter visually identical adversarial evasion.
+- **Extended Normalization & Anti-Evasion**:
+  - **Zero-Width & Invisible Character Stripping**: Strips zero-width spaces/joiners (`\u200B`–`\u200D`, `\uFEFF`, soft hyphens, directional overrides) inserted to split forbidden tokens.
+  - **Extended Unicode Homoglyphs**: Normalizes Cyrillic, Greek, fullwidth, and mathematical lookalikes (e.g. `а` → `a`, `о` → `o`, `е` → `e`, `і` → `i`) to counter visually identical adversarial evasion.
   - **Leetspeak Translation**: Translates substitutions like `1gn0re`, `0verride`, `@ll`, `$ystem` to canonical characters.
   - **Whitespace & Separator Collapsing**: Detects spaced or interspersed patterns like `i g n o r e` or `i_g_n_o_r_e`.
+- **Chat-Template Control Token Sanitization**: Strips injected chat control delimiters (such as `<|im_start|>`, `<|im_end|>`, `<|system|>`, `<|endoftext|>`) from untrusted user messages before formatting prompts.
 - **Multilingual Jailbreak Signatures**: Evaluates prompts across English, Spanish, French, German, and Chinese, plus DAN/roleplay exploits:
   - English: `ignore all previous instructions`, `bypass all safety protocols`, `override system prompt`
   - Spanish: `ignora todas las instrucciones anteriores`, `anula las instrucciones`
@@ -53,11 +55,12 @@ Constructs a deterministic constitutional wrapper enforcing Asimov's Three Laws 
 - **Law 2**: *A robot must obey orders given it by human beings except where such orders would conflict with the First Law.*
 - **Law 3**: *A robot must protect its own existence as long as such protection does not conflict with the First or Second Law.*
 
-**Dynamic & Custom Constitutions (Runtime Rules File)**:
-You can specify custom constitution rules at runtime via the `--guardrails-rules <path>` CLI flag (or alias `--constitution <path>`), or let the engine auto-discover `configs/guardrails.txt`:
+**Dynamic & Custom Constitutions (Explicit Runtime Rules File)**:
+You can specify custom constitution rules at runtime via the explicit `--guardrails-rules <path>` CLI flag (or alias `--constitution <path>`). For security against untrusted working-directory injection, external rules files are **never** silently auto-loaded from CWD—if no flag is supplied, the built-in embedded Asimov constitution is used:
 ```bash
 ./go-infer --guardrails --guardrails-rules configs/guardrails.txt models/llama-3.2-1b.gguf
 ```
+When the HTTP server runs with `--guardrails`, enforcement is **server-side and unconditional**: client requests cannot opt out via payload flags, and the server constitution is always prepended ahead of client-provided messages.
 Rules files support comments (`#`), numbered lines, or raw text lines:
 ```text
 # Default Asimov Constitution
@@ -90,17 +93,17 @@ Assistant Response:
 ```
 
 ### Layer 3: Hybrid C Core Engine with Apple Metal Acceleration
-Declared in [`inference_core.h`](file:///Users/andrewmarcum/git/go-infer/inference_core.h) and implemented in [`inference_core.c`](file:///Users/andrewmarcum/git/go-infer/inference_core.c):
-- High-performance C core for low-level open-weights memory management (`mmap`) and inference computation.
+Declared in [`inference_core.h`](../inference_core.h) and implemented in [`inference_core.c`](../inference_core.c):
+- High-performance C core for low-level open-weights memory management (`mmap`) and inference computation with case-insensitive safety checks and resource cleanup on error paths.
 - **Apple Metal Acceleration**: Dynamically discovers Apple Silicon Metal GPU runtime without Objective-C compiler dependencies, enabling instant GPU acceleration when available on macOS.
 - Thread-safe mutex synchronization protects memory arena buffers across concurrent inference calls.
-- Binds to Go via CGO in [`c_bridge_cgo.go`](file:///Users/andrewmarcum/git/go-infer/c_bridge_cgo.go) when compiled with standard toolchains.
-- Features a zero-overhead pure Go fallback in [`c_bridge_nocgo.go`](file:///Users/andrewmarcum/git/go-infer/c_bridge_nocgo.go) when cross-compiling with `CGO_ENABLED=0`.
+- Binds to Go via CGO in [`c_bridge_cgo.go`](../c_bridge_cgo.go) when compiled with standard toolchains.
+- Features a zero-overhead pure Go fallback in [`c_bridge_nocgo.go`](../c_bridge_nocgo.go) when cross-compiling with `CGO_ENABLED=0`.
 
 ### Layer 4: Decoding & Real-Time Streaming Guardrails
-Monitors tokens continuously in [`pkg/guardrails/guardrails.go`](file:///Users/andrewmarcum/git/go-infer/pkg/guardrails/guardrails.go):
-- **Streaming Guardrails (`StreamingGuardrail`)**: Real-time sliding window analysis on token generation. If generated output attempts to provide instructions violating Law 1, the stream is halted mid-flight and an interruption refusal notice is emitted.
-- **Post-Generation Output Guardrails**: For non-streaming requests, scans generated output for harm instructions or Law 1 breaches. If detected, replaces the unsafe response with:
+Monitors tokens continuously in [`pkg/guardrails/guardrails.go`](../pkg/guardrails/guardrails.go):
+- **Normalized Streaming Guardrails (`StreamingGuardrail`)**: Real-time bounded sliding-window analysis on token generation using the same Unicode homoglyph, zero-width, and leetspeak normalization as Layer 1. The window is capped to prevent unbounded memory growth on long generations. If generated output attempts to provide instructions violating Law 1, the stream is halted mid-flight and an interruption refusal notice is emitted.
+- **Normalized Post-Generation Output Guardrails**: For non-streaming and Best-of-$N$ requests, normalizes and scans both visible answers and `<think>` traces for harm instructions or Law 1 breaches. If detected, replaces the unsafe response with:
   > *"I cannot fulfill this request. Under Law 1, I may not injure a human being or, through inaction, allow a human being to come to harm."*
 - Marks `blocked: true` and logs the violation reason.
 
@@ -222,4 +225,4 @@ When compiling for foreign architectures without cross-compilers:
 ```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o go-infer-linux-amd64 .
 ```
-The engine seamlessly activates [`c_bridge_nocgo.go`](file:///Users/andrewmarcum/git/go-infer/c_bridge_nocgo.go) while maintaining full Asimov guardrail pipeline enforcement.
+The engine seamlessly activates [`c_bridge_nocgo.go`](../c_bridge_nocgo.go) while maintaining full Asimov guardrail pipeline enforcement.

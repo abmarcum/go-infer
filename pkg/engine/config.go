@@ -8,6 +8,7 @@ type ModelConfig struct {
 	NumLayers             int     // Number of transformer layers (llama.block_count)
 	NumHeads              int     // Number of query attention heads (llama.attention.head_count)
 	NumKVHeads            int     // Number of key/value attention heads (llama.attention.head_count_kv)
+	HeadDimOverride       int     // Explicit per-head dimension when HeadDim != Dim/NumHeads (e.g. qwen4_moe)
 	VocabSize             int     // Vocabulary size
 	SeqLen                int     // Maximum context sequence length (llama.context_length)
 	RopeTheta             float32 // Rotary frequency base (llama.rope.freq_base)
@@ -27,6 +28,9 @@ type ModelConfig struct {
 
 // HeadDim returns the dimension per attention head.
 func (c *ModelConfig) HeadDim() int {
+	if c.HeadDimOverride > 0 {
+		return c.HeadDimOverride
+	}
 	if c.Architecture == "qwen35" {
 		return 256
 	}
@@ -38,6 +42,9 @@ func (c *ModelConfig) HeadDim() int {
 
 // AttnDim returns the total dimension across all query attention heads.
 func (c *ModelConfig) AttnDim() int {
+	if c.HeadDimOverride > 0 && c.NumHeads > 0 {
+		return c.NumHeads * c.HeadDimOverride
+	}
 	if c.Architecture == "qwen35" {
 		return 6144
 	}
@@ -46,6 +53,9 @@ func (c *ModelConfig) AttnDim() int {
 
 // KVDim returns the total dimension for key and value projections.
 func (c *ModelConfig) KVDim() int {
+	if c.HeadDimOverride > 0 && c.NumKVHeads > 0 {
+		return c.NumKVHeads * c.HeadDimOverride
+	}
 	if c.Architecture == "qwen35" {
 		return c.NumKVHeads * c.HeadDim() // 4 * 256 = 1024
 	}

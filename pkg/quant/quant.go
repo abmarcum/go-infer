@@ -61,10 +61,23 @@ func BF16ToFP32(u uint16) float32 {
 	return math.Float32frombits(uint32(u) << 16)
 }
 
+// ViewF32 returns a zero-copy []float32 view over 4-byte-aligned little-endian raw bytes (e.g. mmap).
+// Falls back to an allocating copy if the slice is unaligned.
+func ViewF32(data []byte, numElements int) []float32 {
+	if numElements <= 0 || len(data) < numElements*4 {
+		return make([]float32, numElements)
+	}
+	ptr := unsafe.Pointer(&data[0])
+	if uintptr(ptr)%4 == 0 {
+		return unsafe.Slice((*float32)(ptr), numElements)
+	}
+	return DequantizeF32(data, numElements)
+}
+
 // DequantizeF32 converts raw little-endian bytes to []float32
 func DequantizeF32(data []byte, numElements int) []float32 {
 	out := make([]float32, numElements)
-	if len(data) < numElements*4 {
+	if len(data) < numElements*4 || numElements <= 0 {
 		return out
 	}
 	src := unsafe.Slice((*float32)(unsafe.Pointer(&data[0])), numElements)
@@ -92,14 +105,13 @@ func DequantizeBF16(data []byte, numElements int) []float32 {
 	return out
 }
 
-// DequantizeQ4_0 converts Q4_0 byte blocks to []float32
-func DequantizeQ4_0(data []byte, numElements int) []float32 {
-	out := make([]float32, numElements)
+// DequantizeQ4_0Into decodes Q4_0 blocks directly into out with zero heap allocations.
+func DequantizeQ4_0Into(out []float32, data []byte, numElements int) {
 	numBlocks := numElements / 32
 	offset := 0
 	outIdx := 0
 
-	for i := 0; i < numBlocks && offset+18 <= len(data); i++ {
+	for i := 0; i < numBlocks && offset+18 <= len(data) && outIdx+32 <= len(out); i++ {
 		d := FP16ToFP32(binary.LittleEndian.Uint16(data[offset:]))
 		offset += 2
 		for j := 0; j < 16; j++ {
@@ -112,17 +124,22 @@ func DequantizeQ4_0(data []byte, numElements int) []float32 {
 		offset += 16
 		outIdx += 32
 	}
+}
+
+// DequantizeQ4_0 converts Q4_0 byte blocks to []float32
+func DequantizeQ4_0(data []byte, numElements int) []float32 {
+	out := make([]float32, numElements)
+	DequantizeQ4_0Into(out, data, numElements)
 	return out
 }
 
-// DequantizeQ4_1 converts Q4_1 byte blocks to []float32
-func DequantizeQ4_1(data []byte, numElements int) []float32 {
-	out := make([]float32, numElements)
+// DequantizeQ4_1Into decodes Q4_1 blocks directly into out with zero heap allocations.
+func DequantizeQ4_1Into(out []float32, data []byte, numElements int) {
 	numBlocks := numElements / 32
 	offset := 0
 	outIdx := 0
 
-	for i := 0; i < numBlocks && offset+20 <= len(data); i++ {
+	for i := 0; i < numBlocks && offset+20 <= len(data) && outIdx+32 <= len(out); i++ {
 		d := FP16ToFP32(binary.LittleEndian.Uint16(data[offset:]))
 		m := FP16ToFP32(binary.LittleEndian.Uint16(data[offset+2:]))
 		offset += 4
@@ -136,17 +153,22 @@ func DequantizeQ4_1(data []byte, numElements int) []float32 {
 		offset += 16
 		outIdx += 32
 	}
+}
+
+// DequantizeQ4_1 converts Q4_1 byte blocks to []float32
+func DequantizeQ4_1(data []byte, numElements int) []float32 {
+	out := make([]float32, numElements)
+	DequantizeQ4_1Into(out, data, numElements)
 	return out
 }
 
-// DequantizeQ5_0 converts Q5_0 byte blocks to []float32
-func DequantizeQ5_0(data []byte, numElements int) []float32 {
-	out := make([]float32, numElements)
+// DequantizeQ5_0Into decodes Q5_0 blocks directly into out with zero heap allocations.
+func DequantizeQ5_0Into(out []float32, data []byte, numElements int) {
 	numBlocks := numElements / 32
 	offset := 0
 	outIdx := 0
 
-	for i := 0; i < numBlocks && offset+22 <= len(data); i++ {
+	for i := 0; i < numBlocks && offset+22 <= len(data) && outIdx+32 <= len(out); i++ {
 		d := FP16ToFP32(binary.LittleEndian.Uint16(data[offset:]))
 		qh := binary.LittleEndian.Uint32(data[offset+2:])
 		offset += 6
@@ -162,17 +184,22 @@ func DequantizeQ5_0(data []byte, numElements int) []float32 {
 		offset += 16
 		outIdx += 32
 	}
+}
+
+// DequantizeQ5_0 converts Q5_0 byte blocks to []float32
+func DequantizeQ5_0(data []byte, numElements int) []float32 {
+	out := make([]float32, numElements)
+	DequantizeQ5_0Into(out, data, numElements)
 	return out
 }
 
-// DequantizeQ5_1 converts Q5_1 byte blocks to []float32
-func DequantizeQ5_1(data []byte, numElements int) []float32 {
-	out := make([]float32, numElements)
+// DequantizeQ5_1Into decodes Q5_1 blocks directly into out with zero heap allocations.
+func DequantizeQ5_1Into(out []float32, data []byte, numElements int) {
 	numBlocks := numElements / 32
 	offset := 0
 	outIdx := 0
 
-	for i := 0; i < numBlocks && offset+24 <= len(data); i++ {
+	for i := 0; i < numBlocks && offset+24 <= len(data) && outIdx+32 <= len(out); i++ {
 		d := FP16ToFP32(binary.LittleEndian.Uint16(data[offset:]))
 		m := FP16ToFP32(binary.LittleEndian.Uint16(data[offset+2:]))
 		qh := binary.LittleEndian.Uint32(data[offset+4:])
@@ -189,17 +216,22 @@ func DequantizeQ5_1(data []byte, numElements int) []float32 {
 		offset += 16
 		outIdx += 32
 	}
+}
+
+// DequantizeQ5_1 converts Q5_1 byte blocks to []float32
+func DequantizeQ5_1(data []byte, numElements int) []float32 {
+	out := make([]float32, numElements)
+	DequantizeQ5_1Into(out, data, numElements)
 	return out
 }
 
-// DequantizeQ8_0 converts Q8_0 byte blocks to []float32
-func DequantizeQ8_0(data []byte, numElements int) []float32 {
-	out := make([]float32, numElements)
+// DequantizeQ8_0Into decodes Q8_0 blocks directly into out with zero heap allocations.
+func DequantizeQ8_0Into(out []float32, data []byte, numElements int) {
 	numBlocks := numElements / 32
 	offset := 0
 	outIdx := 0
 
-	for i := 0; i < numBlocks && offset+34 <= len(data); i++ {
+	for i := 0; i < numBlocks && offset+34 <= len(data) && outIdx+32 <= len(out); i++ {
 		d := FP16ToFP32(binary.LittleEndian.Uint16(data[offset:]))
 		offset += 2
 		for j := 0; j < 32; j++ {
@@ -208,36 +240,42 @@ func DequantizeQ8_0(data []byte, numElements int) []float32 {
 		offset += 32
 		outIdx += 32
 	}
+}
+
+// DequantizeQ8_0 converts Q8_0 byte blocks to []float32
+func DequantizeQ8_0(data []byte, numElements int) []float32 {
+	out := make([]float32, numElements)
+	DequantizeQ8_0Into(out, data, numElements)
 	return out
 }
 
-// DequantizeQ4_K converts Q4_K byte blocks (256 elements per 144 bytes) to []float32
-func DequantizeQ4_K(data []byte, numElements int) []float32 {
-	out := make([]float32, numElements)
+// DequantizeQ4_KInto decodes Q4_K blocks directly into out with zero heap allocations.
+func DequantizeQ4_KInto(out []float32, data []byte, numElements int) {
 	numBlocks := numElements / 256
 	offset := 0
 	outIdx := 0
 
-	for i := 0; i < numBlocks && offset+144 <= len(data); i++ {
+	for i := 0; i < numBlocks && offset+144 <= len(data) && outIdx+256 <= len(out); i++ {
 		d := FP16ToFP32(binary.LittleEndian.Uint16(data[offset:]))
 		dmin := FP16ToFP32(binary.LittleEndian.Uint16(data[offset+2:]))
 		scales := data[offset+4 : offset+16]
 		qs := data[offset+16 : offset+144]
 		offset += 144
 
-		getScaleMin := func(j int) (float32, float32) {
-			if j < 4 {
-				return float32(scales[j]&63) * d, float32(scales[j+4]&63) * dmin
-			}
-			sc := float32((scales[j+4]&0xF)|((scales[j-4]>>6)<<4)) * d
-			m := float32((scales[j+4]>>4)|((scales[j]>>6)<<4)) * dmin
-			return sc, m
-		}
-
 		for c := 0; c < 4; c++ {
 			is := c * 2
-			d1, m1 := getScaleMin(is + 0)
-			d2, m2 := getScaleMin(is + 1)
+			var d1, m1, d2, m2 float32
+			if is < 4 {
+				d1 = float32(scales[is]&63) * d
+				m1 = float32(scales[is+4]&63) * dmin
+				d2 = float32(scales[is+1]&63) * d
+				m2 = float32(scales[is+5]&63) * dmin
+			} else {
+				d1 = float32((scales[is+4]&0xF)|((scales[is-4]>>6)<<4)) * d
+				m1 = float32((scales[is+4]>>4)|((scales[is]>>6)<<4)) * dmin
+				d2 = float32((scales[is+5]&0xF)|((scales[is-3]>>6)<<4)) * d
+				m2 = float32((scales[is+5]>>4)|((scales[is+1]>>6)<<4)) * dmin
+			}
 			qChunk := qs[c*32 : (c+1)*32]
 			baseOut := outIdx + c*64
 
@@ -249,17 +287,22 @@ func DequantizeQ4_K(data []byte, numElements int) []float32 {
 		}
 		outIdx += 256
 	}
+}
+
+// DequantizeQ4_K converts Q4_K byte blocks (256 elements per 144 bytes) to []float32
+func DequantizeQ4_K(data []byte, numElements int) []float32 {
+	out := make([]float32, numElements)
+	DequantizeQ4_KInto(out, data, numElements)
 	return out
 }
 
-// DequantizeQ6_K converts Q6_K byte blocks (256 elements per 210 bytes) to []float32
-func DequantizeQ6_K(data []byte, numElements int) []float32 {
-	out := make([]float32, numElements)
+// DequantizeQ6_KInto decodes Q6_K blocks directly into out with zero heap allocations.
+func DequantizeQ6_KInto(out []float32, data []byte, numElements int) {
 	numBlocks := numElements / 256
 	offset := 0
 	outIdx := 0
 
-	for i := 0; i < numBlocks && offset+210 <= len(data); i++ {
+	for i := 0; i < numBlocks && offset+210 <= len(data) && outIdx+256 <= len(out); i++ {
 		ql := data[offset : offset+128]
 		qh := data[offset+128 : offset+192]
 		scales := data[offset+192 : offset+208]
@@ -287,12 +330,21 @@ func DequantizeQ6_K(data []byte, numElements int) []float32 {
 		}
 		outIdx += 256
 	}
+}
+
+// DequantizeQ6_K converts Q6_K byte blocks (256 elements per 210 bytes) to []float32
+func DequantizeQ6_K(data []byte, numElements int) []float32 {
+	out := make([]float32, numElements)
+	DequantizeQ6_KInto(out, data, numElements)
 	return out
 }
 
 // DotVecQ4_0 performs a direct dot product between activation vector x (F32) and quantized weights Q4_0
 func DotVecQ4_0(x []float32, rawBlocks []byte, numElements int) float32 {
 	numBlocks := numElements / 32
+	if numBlocks <= 0 || len(rawBlocks) < numBlocks*18 || len(x) < numBlocks*32 {
+		return 0
+	}
 	var total float32
 
 	blockPtr := (*BlockQ4_0)(unsafe.Pointer(&rawBlocks[0]))
@@ -319,6 +371,9 @@ func DotVecQ4_0(x []float32, rawBlocks []byte, numElements int) float32 {
 // DotVecQ8_0 performs a direct dot product between activation vector x (F32) and quantized weights Q8_0
 func DotVecQ8_0(x []float32, rawBlocks []byte, numElements int) float32 {
 	numBlocks := numElements / 32
+	if numBlocks <= 0 || len(rawBlocks) < numBlocks*34 || len(x) < numBlocks*32 {
+		return 0
+	}
 	var total float32
 
 	blockPtr := (*BlockQ8_0)(unsafe.Pointer(&rawBlocks[0]))
@@ -338,14 +393,13 @@ func DotVecQ8_0(x []float32, rawBlocks []byte, numElements int) float32 {
 	return total
 }
 
-// DequantizeQ2_K converts Q2_K byte blocks (256 elements per 84 bytes) to []float32
-func DequantizeQ2_K(data []byte, numElements int) []float32 {
-	out := make([]float32, numElements)
+// DequantizeQ2_KInto decodes Q2_K blocks directly into out with zero heap allocations.
+func DequantizeQ2_KInto(out []float32, data []byte, numElements int) {
 	numBlocks := numElements / 256
 	offset := 0
 	outIdx := 0
 
-	for i := 0; i < numBlocks && offset+84 <= len(data); i++ {
+	for i := 0; i < numBlocks && offset+84 <= len(data) && outIdx+256 <= len(out); i++ {
 		scales := data[offset : offset+16]
 		qs := data[offset+16 : offset+80]
 		d := FP16ToFP32(binary.LittleEndian.Uint16(data[offset+80:]))
@@ -365,17 +419,22 @@ func DequantizeQ2_K(data []byte, numElements int) []float32 {
 		}
 		outIdx += 256
 	}
+}
+
+// DequantizeQ2_K converts Q2_K byte blocks (256 elements per 84 bytes) to []float32
+func DequantizeQ2_K(data []byte, numElements int) []float32 {
+	out := make([]float32, numElements)
+	DequantizeQ2_KInto(out, data, numElements)
 	return out
 }
 
-// DequantizeQ3_K converts Q3_K byte blocks (256 elements per 110 bytes) to []float32
-func DequantizeQ3_K(data []byte, numElements int) []float32 {
-	out := make([]float32, numElements)
+// DequantizeQ3_KInto decodes Q3_K blocks directly into out with zero heap allocations.
+func DequantizeQ3_KInto(out []float32, data []byte, numElements int) {
 	numBlocks := numElements / 256
 	offset := 0
 	outIdx := 0
 
-	for i := 0; i < numBlocks && offset+110 <= len(data); i++ {
+	for i := 0; i < numBlocks && offset+110 <= len(data) && outIdx+256 <= len(out); i++ {
 		hmask := data[offset : offset+32]
 		qs := data[offset+32 : offset+96]
 		scales := data[offset+96 : offset+108]
@@ -400,6 +459,12 @@ func DequantizeQ3_K(data []byte, numElements int) []float32 {
 		}
 		outIdx += 256
 	}
+}
+
+// DequantizeQ3_K converts Q3_K byte blocks (256 elements per 110 bytes) to []float32
+func DequantizeQ3_K(data []byte, numElements int) []float32 {
+	out := make([]float32, numElements)
+	DequantizeQ3_KInto(out, data, numElements)
 	return out
 }
 
@@ -520,69 +585,282 @@ func QuantizeQ4_0(src []float32) []byte {
 	return out
 }
 
-// DotVecQ2_K performs dot product for Q2_K block
+// DotVecQ2_K performs a fused zero-allocation dot product for Q2_K blocks.
 func DotVecQ2_K(x []float32, rawBlocks []byte, numElements int) float32 {
-	deq := DequantizeQ2_K(rawBlocks, numElements)
-	return DotVecF32(x, deq)
+	numBlocks := numElements / 256
+	if numBlocks <= 0 || len(x) < numBlocks*256 {
+		return 0
+	}
+	var total float32
+	offset := 0
+	xIdx := 0
+
+	for i := 0; i < numBlocks && offset+84 <= len(rawBlocks); i++ {
+		scales := rawBlocks[offset : offset+16]
+		qs := rawBlocks[offset+16 : offset+80]
+		d := FP16ToFP32(binary.LittleEndian.Uint16(rawBlocks[offset+80:]))
+		dmin := FP16ToFP32(binary.LittleEndian.Uint16(rawBlocks[offset+82:]))
+		offset += 84
+
+		for sb := 0; sb < 16; sb++ {
+			sc := float32(scales[sb]&0x0F) * d
+			m := float32(scales[sb]>>4) * dmin
+			var sumQ, sumX float32
+			base := sb * 16
+			for j := 0; j < 16; j++ {
+				idx := base + j
+				q := float32((qs[idx>>2] >> ((idx & 3) * 2)) & 3)
+				xv := x[xIdx+idx]
+				sumQ += q * xv
+				sumX += xv
+			}
+			total += sc*sumQ - m*sumX
+		}
+		xIdx += 256
+	}
+	return total
 }
 
-// DotVecQ3_K performs dot product for Q3_K block
+// DotVecQ3_K performs a fused zero-allocation dot product for Q3_K blocks.
 func DotVecQ3_K(x []float32, rawBlocks []byte, numElements int) float32 {
-	deq := DequantizeQ3_K(rawBlocks, numElements)
-	return DotVecF32(x, deq)
+	numBlocks := numElements / 256
+	if numBlocks <= 0 || len(x) < numBlocks*256 {
+		return 0
+	}
+	var total float32
+	offset := 0
+	xIdx := 0
+
+	for i := 0; i < numBlocks && offset+110 <= len(rawBlocks); i++ {
+		hmask := rawBlocks[offset : offset+32]
+		qs := rawBlocks[offset+32 : offset+96]
+		scales := rawBlocks[offset+96 : offset+108]
+		d := FP16ToFP32(binary.LittleEndian.Uint16(rawBlocks[offset+108:]))
+		offset += 110
+
+		for sb := 0; sb < 16; sb++ {
+			sc := float32(int8(scales[sb%12])) * d
+			var subSum float32
+			base := sb * 16
+			for j := 0; j < 16; j++ {
+				idx := base + j
+				low2 := (qs[idx>>2] >> ((idx & 3) * 2)) & 3
+				high1 := (hmask[idx>>3] >> (idx & 7)) & 1
+				q := int(low2) | (int(high1) << 2) - 4
+				subSum += float32(q) * x[xIdx+idx]
+			}
+			total += subSum * sc
+		}
+		xIdx += 256
+	}
+	return total
 }
 
-// DotVecQ4_K performs a dot product for Q4_K block
+// DotVecQ4_K performs a fused zero-allocation dot product for Q4_K blocks.
 func DotVecQ4_K(x []float32, rawBlocks []byte, numElements int) float32 {
-	deq := DequantizeQ4_K(rawBlocks, numElements)
-	return DotVecF32(x, deq)
+	numBlocks := numElements / 256
+	if numBlocks <= 0 || len(x) < numBlocks*256 {
+		return 0
+	}
+	var total float32
+	offset := 0
+	xIdx := 0
+
+	for i := 0; i < numBlocks && offset+144 <= len(rawBlocks); i++ {
+		d := FP16ToFP32(binary.LittleEndian.Uint16(rawBlocks[offset:]))
+		dmin := FP16ToFP32(binary.LittleEndian.Uint16(rawBlocks[offset+2:]))
+		scales := rawBlocks[offset+4 : offset+16]
+		qs := rawBlocks[offset+16 : offset+144]
+		offset += 144
+
+		for c := 0; c < 4; c++ {
+			is := c * 2
+			var d1, m1, d2, m2 float32
+			if is < 4 {
+				d1 = float32(scales[is]&63) * d
+				m1 = float32(scales[is+4]&63) * dmin
+				d2 = float32(scales[is+1]&63) * d
+				m2 = float32(scales[is+5]&63) * dmin
+			} else {
+				d1 = float32((scales[is+4]&0xF)|((scales[is-4]>>6)<<4)) * d
+				m1 = float32((scales[is+4]>>4)|((scales[is]>>6)<<4)) * dmin
+				d2 = float32((scales[is+5]&0xF)|((scales[is-3]>>6)<<4)) * d
+				m2 = float32((scales[is+5]>>4)|((scales[is+1]>>6)<<4)) * dmin
+			}
+
+			qChunk := qs[c*32 : (c+1)*32]
+			xSub := x[xIdx+c*64 : xIdx+c*64+64]
+			var sumQ1, sumX1, sumQ2, sumX2 float32
+			for l := 0; l < 32; l++ {
+				b := qChunk[l]
+				x0 := xSub[l]
+				x1 := xSub[l+32]
+				sumQ1 += float32(b&0x0F) * x0
+				sumX1 += x0
+				sumQ2 += float32(b>>4) * x1
+				sumX2 += x1
+			}
+			total += d1*sumQ1 - m1*sumX1 + d2*sumQ2 - m2*sumX2
+		}
+		xIdx += 256
+	}
+	return total
 }
 
-// DotVecQ6_K performs a dot product for Q6_K block
+// DotVecQ6_K performs a fused zero-allocation dot product for Q6_K blocks.
 func DotVecQ6_K(x []float32, rawBlocks []byte, numElements int) float32 {
-	deq := DequantizeQ6_K(rawBlocks, numElements)
-	return DotVecF32(x, deq)
+	numBlocks := numElements / 256
+	if numBlocks <= 0 || len(x) < numBlocks*256 {
+		return 0
+	}
+	var total float32
+	offset := 0
+	xIdx := 0
+
+	for i := 0; i < numBlocks && offset+210 <= len(rawBlocks); i++ {
+		ql := rawBlocks[offset : offset+128]
+		qh := rawBlocks[offset+128 : offset+192]
+		scales := rawBlocks[offset+192 : offset+208]
+		d := FP16ToFP32(binary.LittleEndian.Uint16(rawBlocks[offset+208:]))
+		offset += 210
+
+		var blockSum float32
+		for n := 0; n < 2; n++ {
+			qlSub := ql[n*64:]
+			qhSub := qh[n*32:]
+			scSub := scales[n*8:]
+			xSub := x[xIdx+n*128 : xIdx+n*128+128]
+
+			for l := 0; l < 32; l++ {
+				is := l >> 4
+				q1 := int((qlSub[l]&0x0F)|(((qhSub[l]>>0)&3)<<4)) - 32
+				q2 := int((qlSub[l+32]&0x0F)|(((qhSub[l]>>2)&3)<<4)) - 32
+				q3 := int(((qlSub[l]>>4)&0x0F)|(((qhSub[l]>>4)&3)<<4)) - 32
+				q4 := int(((qlSub[l+32]>>4)&0x0F)|(((qhSub[l]>>6)&3)<<4)) - 32
+
+				blockSum += float32(int8(scSub[is+0]))*float32(q1)*xSub[l+0] +
+					float32(int8(scSub[is+2]))*float32(q2)*xSub[l+32] +
+					float32(int8(scSub[is+4]))*float32(q3)*xSub[l+64] +
+					float32(int8(scSub[is+6]))*float32(q4)*xSub[l+96]
+			}
+		}
+		total += d * blockSum
+		xIdx += 256
+	}
+	return total
 }
 
-// DotVecF32 computes vector dot product of two float32 slices
+// DotVecF32 computes vector dot product of two float32 slices using 4 independent accumulators for FMA pipelining.
 func DotVecF32(x, w []float32) float32 {
 	n := len(x)
-	var sum float32
+	if len(w) < n {
+		n = len(w)
+	}
+	if n == 0 {
+		return 0
+	}
+	_ = x[n-1]
+	_ = w[n-1]
+	var s0, s1, s2, s3 float32
 	i := 0
 	for ; i <= n-8; i += 8 {
-		sum += x[i]*w[i] +
-			x[i+1]*w[i+1] +
-			x[i+2]*w[i+2] +
-			x[i+3]*w[i+3] +
-			x[i+4]*w[i+4] +
-			x[i+5]*w[i+5] +
-			x[i+6]*w[i+6] +
-			x[i+7]*w[i+7]
+		s0 += x[i]*w[i] + x[i+4]*w[i+4]
+		s1 += x[i+1]*w[i+1] + x[i+5]*w[i+5]
+		s2 += x[i+2]*w[i+2] + x[i+6]*w[i+6]
+		s3 += x[i+3]*w[i+3] + x[i+7]*w[i+7]
 	}
+	sum := (s0 + s1) + (s2 + s3)
 	for ; i < n; i++ {
 		sum += x[i] * w[i]
 	}
 	return sum
 }
 
-// DotVecF16 computes dot product between F32 vector x and raw FP16 weights
+// AxpyF32 computes dst[i] += scale * src[i] using 8x unrolling and bounds-check elimination.
+func AxpyF32(dst, src []float32, scale float32) {
+	n := len(dst)
+	if len(src) < n {
+		n = len(src)
+	}
+	if n == 0 || scale == 0 {
+		return
+	}
+	_ = dst[n-1]
+	_ = src[n-1]
+	i := 0
+	for ; i <= n-8; i += 8 {
+		dst[i] += scale * src[i]
+		dst[i+1] += scale * src[i+1]
+		dst[i+2] += scale * src[i+2]
+		dst[i+3] += scale * src[i+3]
+		dst[i+4] += scale * src[i+4]
+		dst[i+5] += scale * src[i+5]
+		dst[i+6] += scale * src[i+6]
+		dst[i+7] += scale * src[i+7]
+	}
+	for ; i < n; i++ {
+		dst[i] += scale * src[i]
+	}
+}
+
+// DotVecF16 computes dot product between F32 vector x and raw FP16 weights with hoisted bounds checks and 4x unrolling.
 func DotVecF16(x []float32, rawF16 []byte, numElements int) float32 {
-	var sum float32
-	for i := 0; i < numElements && i*2+1 < len(rawF16); i++ {
-		h := binary.LittleEndian.Uint16(rawF16[i*2:])
-		w := FP16ToFP32(h)
-		sum += x[i] * w
+	n := numElements
+	if len(x) < n {
+		n = len(x)
+	}
+	if maxN := len(rawF16) / 2; maxN < n {
+		n = maxN
+	}
+	if n <= 0 {
+		return 0
+	}
+	_ = x[n-1]
+	_ = rawF16[n*2-1]
+	var s0, s1, s2, s3 float32
+	i := 0
+	for ; i <= n-4; i += 4 {
+		b := i * 2
+		s0 += x[i] * FP16ToFP32(uint16(rawF16[b])|uint16(rawF16[b+1])<<8)
+		s1 += x[i+1] * FP16ToFP32(uint16(rawF16[b+2])|uint16(rawF16[b+3])<<8)
+		s2 += x[i+2] * FP16ToFP32(uint16(rawF16[b+4])|uint16(rawF16[b+5])<<8)
+		s3 += x[i+3] * FP16ToFP32(uint16(rawF16[b+6])|uint16(rawF16[b+7])<<8)
+	}
+	sum := (s0 + s1) + (s2 + s3)
+	for ; i < n; i++ {
+		b := i * 2
+		sum += x[i] * FP16ToFP32(uint16(rawF16[b])|uint16(rawF16[b+1])<<8)
 	}
 	return sum
 }
 
-// DotVecBF16 computes dot product between F32 vector x and raw BF16 weights
+// DotVecBF16 computes dot product between F32 vector x and raw BF16 weights with hoisted bounds checks and 4x unrolling.
 func DotVecBF16(x []float32, rawBF16 []byte, numElements int) float32 {
-	var sum float32
-	for i := 0; i < numElements && i*2+1 < len(rawBF16); i++ {
-		h := binary.LittleEndian.Uint16(rawBF16[i*2:])
-		w := BF16ToFP32(h)
-		sum += x[i] * w
+	n := numElements
+	if len(x) < n {
+		n = len(x)
+	}
+	if maxN := len(rawBF16) / 2; maxN < n {
+		n = maxN
+	}
+	if n <= 0 {
+		return 0
+	}
+	_ = x[n-1]
+	_ = rawBF16[n*2-1]
+	var s0, s1, s2, s3 float32
+	i := 0
+	for ; i <= n-4; i += 4 {
+		b := i * 2
+		s0 += x[i] * BF16ToFP32(uint16(rawBF16[b])|uint16(rawBF16[b+1])<<8)
+		s1 += x[i+1] * BF16ToFP32(uint16(rawBF16[b+2])|uint16(rawBF16[b+3])<<8)
+		s2 += x[i+2] * BF16ToFP32(uint16(rawBF16[b+4])|uint16(rawBF16[b+5])<<8)
+		s3 += x[i+3] * BF16ToFP32(uint16(rawBF16[b+6])|uint16(rawBF16[b+7])<<8)
+	}
+	sum := (s0 + s1) + (s2 + s3)
+	for ; i < n; i++ {
+		b := i * 2
+		sum += x[i] * BF16ToFP32(uint16(rawBF16[b])|uint16(rawBF16[b+1])<<8)
 	}
 	return sum
 }

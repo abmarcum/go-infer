@@ -157,3 +157,77 @@ func TestQuantizeAndDequantizeQ4_0(t *testing.T) {
 		}
 	}
 }
+
+func TestFusedKQuantDotProductsZeroAllocAndAccuracy(t *testing.T) {
+	const n = 512
+	x := make([]float32, n)
+	for i := range x {
+		x[i] = float32(i%17-8) * 0.125
+	}
+
+	makePattern := func(size int) []byte {
+		b := make([]byte, size)
+		for i := range b {
+			b[i] = byte((i*37 + 11) & 0xFF)
+		}
+		return b
+	}
+
+	// Q4_K
+	q4k := makePattern(2 * 144)
+	for blk := 0; blk < 2; blk++ {
+		binary.LittleEndian.PutUint16(q4k[blk*144:], FP32ToFP16(0.25))
+		binary.LittleEndian.PutUint16(q4k[blk*144+2:], FP32ToFP16(0.1))
+	}
+	wantQ4K := DotVecF32(x, DequantizeQ4_K(q4k, n))
+	gotQ4K := DotVecQ4_K(x, q4k, n)
+	if math.Abs(float64(gotQ4K-wantQ4K)) > 1e-2 {
+		t.Errorf("DotVecQ4_K mismatch: got %f, want %f", gotQ4K, wantQ4K)
+	}
+	if allocs := testing.AllocsPerRun(50, func() { _ = DotVecQ4_K(x, q4k, n) }); allocs != 0 {
+		t.Errorf("DotVecQ4_K expected 0 allocs, got %v", allocs)
+	}
+
+	// Q6_K
+	q6k := makePattern(2 * 210)
+	for blk := 0; blk < 2; blk++ {
+		binary.LittleEndian.PutUint16(q6k[blk*210+208:], FP32ToFP16(0.125))
+	}
+	wantQ6K := DotVecF32(x, DequantizeQ6_K(q6k, n))
+	gotQ6K := DotVecQ6_K(x, q6k, n)
+	if math.Abs(float64(gotQ6K-wantQ6K)) > 1e-2 {
+		t.Errorf("DotVecQ6_K mismatch: got %f, want %f", gotQ6K, wantQ6K)
+	}
+	if allocs := testing.AllocsPerRun(50, func() { _ = DotVecQ6_K(x, q6k, n) }); allocs != 0 {
+		t.Errorf("DotVecQ6_K expected 0 allocs, got %v", allocs)
+	}
+
+	// Q2_K
+	q2k := makePattern(2 * 84)
+	for blk := 0; blk < 2; blk++ {
+		binary.LittleEndian.PutUint16(q2k[blk*84+80:], FP32ToFP16(0.25))
+		binary.LittleEndian.PutUint16(q2k[blk*84+82:], FP32ToFP16(0.125))
+	}
+	wantQ2K := DotVecF32(x, DequantizeQ2_K(q2k, n))
+	gotQ2K := DotVecQ2_K(x, q2k, n)
+	if math.Abs(float64(gotQ2K-wantQ2K)) > 1e-2 {
+		t.Errorf("DotVecQ2_K mismatch: got %f, want %f", gotQ2K, wantQ2K)
+	}
+	if allocs := testing.AllocsPerRun(50, func() { _ = DotVecQ2_K(x, q2k, n) }); allocs != 0 {
+		t.Errorf("DotVecQ2_K expected 0 allocs, got %v", allocs)
+	}
+
+	// Q3_K
+	q3k := makePattern(2 * 110)
+	for blk := 0; blk < 2; blk++ {
+		binary.LittleEndian.PutUint16(q3k[blk*110+108:], FP32ToFP16(0.25))
+	}
+	wantQ3K := DotVecF32(x, DequantizeQ3_K(q3k, n))
+	gotQ3K := DotVecQ3_K(x, q3k, n)
+	if math.Abs(float64(gotQ3K-wantQ3K)) > 1e-2 {
+		t.Errorf("DotVecQ3_K mismatch: got %f, want %f", gotQ3K, wantQ3K)
+	}
+	if allocs := testing.AllocsPerRun(50, func() { _ = DotVecQ3_K(x, q3k, n) }); allocs != 0 {
+		t.Errorf("DotVecQ3_K expected 0 allocs, got %v", allocs)
+	}
+}

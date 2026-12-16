@@ -59,3 +59,42 @@ func TestGGUFMetadataHelpers(t *testing.T) {
 		t.Errorf("Expected 'test_string' from GetMetadataString")
 	}
 }
+
+func TestGGUFMaliciousHeaderLimits(t *testing.T) {
+	// 1. Huge kvCount claiming 1e12 entries in a 24-byte buffer
+	var buf bytes.Buffer
+	binary.Write(&buf, binary.LittleEndian, uint32(Magic))
+	binary.Write(&buf, binary.LittleEndian, uint32(Version3))
+	binary.Write(&buf, binary.LittleEndian, uint64(0))
+	binary.Write(&buf, binary.LittleEndian, uint64(1<<40))
+	if _, err := parseHeader(bytes.NewReader(buf.Bytes())); err == nil {
+		t.Errorf("Expected error for huge kvCount")
+	}
+
+	// 2. Deeply nested TypeArray exceeding maxGGUFArrayDepth
+	var deep bytes.Buffer
+	binary.Write(&deep, binary.LittleEndian, uint32(Magic))
+	binary.Write(&deep, binary.LittleEndian, uint32(Version3))
+	binary.Write(&deep, binary.LittleEndian, uint64(0))
+	binary.Write(&deep, binary.LittleEndian, uint64(1))
+	binary.Write(&deep, binary.LittleEndian, uint64(1))
+	deep.WriteString("a")
+	binary.Write(&deep, binary.LittleEndian, uint32(TypeArray))
+	for i := 0; i < maxGGUFArrayDepth+5; i++ {
+		binary.Write(&deep, binary.LittleEndian, uint32(TypeArray))
+		binary.Write(&deep, binary.LittleEndian, uint64(1))
+	}
+	if _, err := parseHeader(bytes.NewReader(deep.Bytes())); err == nil {
+		t.Errorf("Expected error for deeply nested GGUF array")
+	}
+
+	// 3. Tensor dimension overflow
+	ti := TensorInfo{
+		Name:       "overflow",
+		Dimensions: []uint64{1 << 35, 1 << 35},
+		Type:       GGMLTypeF32,
+	}
+	if _, err := ti.NumElementsChecked(); err == nil {
+		t.Errorf("Expected integer overflow error for oversized tensor dimensions")
+	}
+}

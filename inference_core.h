@@ -9,6 +9,7 @@ typedef struct {
     int has_metal;
     char* device_name;
     void* metal_device;
+    void* metal_lib_handle;
 } ModelContext;
 
 ModelContext* init_model(const char* path);

@@ -45,3 +45,30 @@ func TestPrefixCacheMiss(t *testing.T) {
 		t.Errorf("Expected miss (0, nil), got (%d, %v)", matchedLen, clonedKV)
 	}
 }
+
+func TestPrefixCacheLRUEvictionAndPartialSnapshot(t *testing.T) {
+	pc := NewPrefixCache(2)
+	kv := NewQuantizedKVCache(2, 256, 32, KVTypeQ8_0)
+	kVec := make([]float32, 32)
+	vVec := make([]float32, 32)
+	for i := range kVec {
+		kVec[i] = float32(i + 1)
+		vVec[i] = float32(i + 2)
+	}
+	kv.Write(0, 0, kVec, vVec)
+
+	pc.Store([]int{1, 2, 3, 4}, kv)
+	pc.Store([]int{5, 6, 7, 8}, kv)
+	// Touch first entry so [5,6,7,8] becomes LRU
+	if n, got := pc.FindLongestPrefix([]int{1, 2, 3, 4, 9}); n != 4 || got == nil || got.Type != KVTypeQ8_0 {
+		t.Fatalf("Expected hit of length 4 with Q8_0 cache, got (%d, %v)", n, got)
+	}
+	// Adding third entry should evict [5,6,7,8]
+	pc.Store([]int{10, 11, 12, 13}, kv)
+	if n, _ := pc.FindLongestPrefix([]int{5, 6, 7, 8, 9}); n != 0 {
+		t.Errorf("Expected LRU entry [5,6,7,8] to be evicted, got hit len %d", n)
+	}
+	if n, _ := pc.FindLongestPrefix([]int{1, 2, 3, 4, 9}); n != 4 {
+		t.Errorf("Expected recently-used entry [1,2,3,4] to remain cached, got %d", n)
+	}
+}

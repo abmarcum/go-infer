@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"flag"
@@ -9,7 +10,10 @@ import (
 	"go-inference/pkg/quant"
 	"log"
 	"os"
+	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -52,107 +56,178 @@ func main() {
 		log.Fatalf("Unsupported target type: %s (choose q4_0 or q8_0)", targetType)
 	}
 
-	// Prepare output file
+	// Pass 1: Deterministic tensor ordering & header layout calculation (zero tensor data buffered in RAM)
+	names := make([]string, 0, len(reader.Header.Tensors))
+	for name := range reader.Header.Tensors {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	type tensorPlan struct {
+		name           string
+		info           gguf.TensorInfo
+		shouldQuantize bool
+		newType        uint32
+		alignedOffset  uint64
+		prePad         uint64
+		outBytes       uint64
+	}
+
+	plans := make([]tensorPlan, 0, len(names))
+	var tensorHeadersBuf bytes.Buffer
+	var currentDataOffset uint64
+
+	for _, name := range names {
+		info := reader.Header.Tensors[name]
+		shouldQuantize := len(info.Dimensions) >= 2 && !strings.Contains(name, "norm") &&
+			(info.Type == gguf.GGMLTypeF32 || info.Type == gguf.GGMLTypeF16)
+
+		newType := info.Type
+		if shouldQuantize {
+			newType = targetGGMLType
+		}
+
+		numElems := info.NumElements()
+		outBytes := uint64(gguf.TensorByteSize(newType, numElems))
+
+		alignedOffset := (currentDataOffset + 31) &^ 31
+		prePad := alignedOffset - currentDataOffset
+
+		plans = append(plans, tensorPlan{
+			name:           name,
+			info:           info,
+			shouldQuantize: shouldQuantize,
+			newType:        newType,
+			alignedOffset:  alignedOffset,
+			prePad:         prePad,
+			outBytes:       outBytes,
+		})
+		currentDataOffset = alignedOffset + outBytes
+
+		// Encode tensor header entry
+		must(binary.Write(&tensorHeadersBuf, binary.LittleEndian, uint64(len(name))))
+		tensorHeadersBuf.WriteString(name)
+		must(binary.Write(&tensorHeadersBuf, binary.LittleEndian, uint32(len(info.Dimensions))))
+		for _, d := range info.Dimensions {
+			must(binary.Write(&tensorHeadersBuf, binary.LittleEndian, d))
+		}
+		must(binary.Write(&tensorHeadersBuf, binary.LittleEndian, newType))
+		must(binary.Write(&tensorHeadersBuf, binary.LittleEndian, alignedOffset))
+	}
+
+	// Open output file and wrap in a 4 MiB buffered writer
 	outFile, err := os.Create(outputPath)
 	if err != nil {
 		log.Fatalf("Failed to create output file: %v", err)
 	}
 	defer outFile.Close()
 
-	// Write GGUF Magic and Version
-	binary.Write(outFile, binary.LittleEndian, uint32(gguf.Magic))
-	binary.Write(outFile, binary.LittleEndian, uint32(gguf.Version3))
-	binary.Write(outFile, binary.LittleEndian, uint64(len(reader.Header.Tensors)))
-	binary.Write(outFile, binary.LittleEndian, uint64(0)) // 0 metadata entries for compact export
+	bw := bufio.NewWriterSize(outFile, 4*1024*1024)
 
-	// Calculate tensor data offsets and write tensor headers
-	var tensorHeadersBuf bytes.Buffer
-	currentDataOffset := uint64(0)
+	// Write GGUF header
+	must(binary.Write(bw, binary.LittleEndian, uint32(gguf.Magic)))
+	must(binary.Write(bw, binary.LittleEndian, uint32(gguf.Version3)))
+	must(binary.Write(bw, binary.LittleEndian, uint64(len(plans))))
+	must(binary.Write(bw, binary.LittleEndian, uint64(0))) // 0 metadata entries
 
-	type TensorEntry struct {
-		Name     string
-		Dims     []uint64
-		OrigType uint32
-		NewType  uint32
-		Data     []byte
-		Offset   uint64
+	_, err = bw.Write(tensorHeadersBuf.Bytes())
+	must(err)
+
+	// Pad to 32-byte alignment before tensor data section
+	headerLen := int64(4+4+8+8) + int64(tensorHeadersBuf.Len())
+	dataStart := (headerLen + 31) &^ 31
+	if padLen := dataStart - headerLen; padLen > 0 {
+		_, err = bw.Write(make([]byte, padLen))
+		must(err)
 	}
 
-	var entries []TensorEntry
-	for name, info := range reader.Header.Tensors {
-		rawData, _, err := reader.GetTensorData(name)
+	// Pass 2: Stream-quantize and write one tensor at a time (keeps peak memory O(single tensor))
+	var zeroPad [32]byte
+	numWorkers := runtime.NumCPU()
+	for _, p := range plans {
+		if p.prePad > 0 {
+			_, err = bw.Write(zeroPad[:p.prePad])
+			must(err)
+		}
+
+		rawData, _, err := reader.GetTensorData(p.name)
 		if err != nil {
-			log.Fatalf("Failed to read tensor %s: %v", name, err)
+			log.Fatalf("Failed to read tensor %s: %v", p.name, err)
 		}
 
-		newType := info.Type
-		var processedData []byte
-
-		// Only quantize 2D weight matrices (e.g. blk.*.attn_*, blk.*.ffn_*, output.weight)
-		shouldQuantize := len(info.Dimensions) >= 2 && !strings.Contains(name, "norm")
-		if shouldQuantize && (info.Type == gguf.GGMLTypeF32 || info.Type == gguf.GGMLTypeF16) {
-			newType = targetGGMLType
+		if p.shouldQuantize {
 			var f32s []float32
-			if info.Type == gguf.GGMLTypeF32 {
-				f32s = quant.DequantizeF32(rawData, info.NumElements())
+			if p.info.Type == gguf.GGMLTypeF32 {
+				f32s = quant.ViewF32(rawData, p.info.NumElements())
 			} else {
-				f32s = quant.DequantizeF16(rawData, info.NumElements())
+				f32s = quant.DequantizeF16(rawData, p.info.NumElements())
 			}
-
-			if targetGGMLType == gguf.GGMLTypeQ4_0 {
-				processedData = quant.QuantizeQ4_0(f32s)
-			} else {
-				processedData = quant.QuantizeQ8_0(f32s)
-			}
+			processed := quantizeParallel(f32s, p.newType, numWorkers)
+			_, err = bw.Write(processed)
+			must(err)
 		} else {
-			processedData = rawData
+			_, err = bw.Write(rawData)
+			must(err)
 		}
-
-		// Align offset to 32 bytes
-		alignedOffset := (currentDataOffset + 31) &^ 31
-		padding := alignedOffset - currentDataOffset
-		if padding > 0 {
-			processedData = append(make([]byte, padding), processedData...)
-		}
-
-		entries = append(entries, TensorEntry{
-			Name:     name,
-			Dims:     info.Dimensions,
-			OrigType: info.Type,
-			NewType:  newType,
-			Data:     processedData,
-			Offset:   alignedOffset,
-		})
-
-		currentDataOffset = alignedOffset + uint64(len(processedData))
-
-		// Write tensor info header
-		binary.Write(&tensorHeadersBuf, binary.LittleEndian, uint64(len(name)))
-		tensorHeadersBuf.WriteString(name)
-		binary.Write(&tensorHeadersBuf, binary.LittleEndian, uint32(len(info.Dimensions)))
-		for _, d := range info.Dimensions {
-			binary.Write(&tensorHeadersBuf, binary.LittleEndian, d)
-		}
-		binary.Write(&tensorHeadersBuf, binary.LittleEndian, newType)
-		binary.Write(&tensorHeadersBuf, binary.LittleEndian, alignedOffset)
 	}
 
-	// Write headers to output
-	outFile.Write(tensorHeadersBuf.Bytes())
-
-	// Pad to 32-byte alignment before tensor data
-	curPos, _ := outFile.Seek(0, os.SEEK_CUR)
-	dataStart := (curPos + 31) &^ 31
-	padLen := dataStart - curPos
-	if padLen > 0 {
-		outFile.Write(make([]byte, padLen))
-	}
-
-	// Write all tensor data
-	for _, entry := range entries {
-		outFile.Write(entry.Data)
-	}
+	must(bw.Flush())
+	must(outFile.Close())
 
 	totalDur := time.Since(start)
 	log.Printf("Successfully quantized model to %s in %.2fs!", outputPath, totalDur.Seconds())
+}
+
+func quantizeParallel(src []float32, targetType uint32, workers int) []byte {
+	numBlocks := (len(src) + 31) / 32
+	if workers <= 1 || numBlocks < 256 {
+		if targetType == gguf.GGMLTypeQ4_0 {
+			return quant.QuantizeQ4_0(src)
+		}
+		return quant.QuantizeQ8_0(src)
+	}
+
+	blockBytes := 34
+	if targetType == gguf.GGMLTypeQ4_0 {
+		blockBytes = 18
+	}
+	out := make([]byte, numBlocks*blockBytes)
+	blocksPerWorker := (numBlocks + workers - 1) / workers
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		startBlk := w * blocksPerWorker
+		if startBlk >= numBlocks {
+			break
+		}
+		endBlk := startBlk + blocksPerWorker
+		if endBlk > numBlocks {
+			endBlk = numBlocks
+		}
+
+		wg.Add(1)
+		go func(sb, eb int) {
+			defer wg.Done()
+			startElem := sb * 32
+			endElem := eb * 32
+			if endElem > len(src) {
+				endElem = len(src)
+			}
+			var chunk []byte
+			if targetType == gguf.GGMLTypeQ4_0 {
+				chunk = quant.QuantizeQ4_0(src[startElem:endElem])
+			} else {
+				chunk = quant.QuantizeQ8_0(src[startElem:endElem])
+			}
+			copy(out[sb*blockBytes:eb*blockBytes], chunk)
+		}(startBlk, endBlk)
+	}
+	wg.Wait()
+	return out
+}
+
+func must(err error) {
+	if err != nil {
+		log.Fatalf("Quantization write error: %v", err)
+	}
 }

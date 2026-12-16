@@ -1,11 +1,12 @@
 package distributed
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"go-inference/pkg/engine"
 	"go-inference/pkg/sampler"
+	"io"
 	"net/http"
 	"time"
 )
@@ -16,6 +17,9 @@ type SpeculativeCoordinator struct {
 	DraftURL     string
 	NumDraft     int
 	HTTPClient   *http.Client
+	Breaker      *CircuitBreaker
+	APIKey       string
+	RequireTLS   bool
 }
 
 // NewSpeculativeCoordinator creates a new speculative decoding coordinator.
@@ -27,12 +31,23 @@ func NewSpeculativeCoordinator(targetEngine *engine.Engine, draftURL string, num
 		TargetEngine: targetEngine,
 		DraftURL:     draftURL,
 		NumDraft:     numDraft,
-		HTTPClient:   &http.Client{Timeout: 10 * time.Second},
+		HTTPClient:   newClusterHTTPClient(10 * time.Second),
+		Breaker:      NewCircuitBreaker(3, 2*time.Second, 30*time.Second),
 	}
 }
 
 // QueryDraftServer requests K candidate speculative draft tokens from the draft server.
 func (c *SpeculativeCoordinator) QueryDraftServer(history []int) ([]int, error) {
+	return c.QueryDraftServerContext(context.Background(), history)
+}
+
+// QueryDraftServerContext requests K candidate speculative draft tokens with context propagation
+// and circuit-breaker protection so unreachable draft servers don't stall every token step.
+func (c *SpeculativeCoordinator) QueryDraftServerContext(ctx context.Context, history []int) ([]int, error) {
+	if c.Breaker != nil && !c.Breaker.Allow() {
+		return nil, fmt.Errorf("circuit breaker open for draft server %s", c.DraftURL)
+	}
+
 	reqBody := SpeculativeDraftRequest{
 		Tokens:    history,
 		NumTokens: c.NumDraft,
@@ -42,20 +57,28 @@ func (c *SpeculativeCoordinator) QueryDraftServer(history []int) ([]int, error) 
 		return nil, fmt.Errorf("marshal draft request: %w", err)
 	}
 
-	resp, err := c.HTTPClient.Post(c.DraftURL+"/v1/dist/speculative-draft", "application/json", bytes.NewReader(data))
+	httpReq, err := newClusterRequest(ctx, c.DraftURL, "/v1/dist/speculative-draft", ContentTypeJSON, ContentTypeJSON, data, c.APIKey, c.RequireTLS)
 	if err != nil {
+		return nil, fmt.Errorf("build draft request: %w", err)
+	}
+	resp, err := c.HTTPClient.Do(httpReq)
+	if err != nil {
+		c.Breaker.RecordFailure()
 		return nil, fmt.Errorf("query draft server: %w", err)
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
+		c.Breaker.RecordFailure()
 		return nil, fmt.Errorf("draft server HTTP error: %s", resp.Status)
 	}
 
 	var res SpeculativeDraftResponse
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxDistResponseBytes)).Decode(&res); err != nil {
+		c.Breaker.RecordFailure()
 		return nil, fmt.Errorf("decode draft response: %w", err)
 	}
+	c.Breaker.RecordSuccess()
 	return res.DraftTokens, nil
 }
 

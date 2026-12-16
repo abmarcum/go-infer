@@ -11,9 +11,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
+
+var semverRe = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$`)
 
 func main() {
 	var outDir string
@@ -28,8 +31,11 @@ func main() {
 	flag.StringVar(&pkgVersion, "version", defaultVer, "Version of package")
 	flag.Parse()
 
-	// Strip leading 'v' if tag formatted like v1.0.0
-	pkgVersion = strings.TrimPrefix(pkgVersion, "v")
+	// Strip leading 'v' if tag formatted like v1.0.0 and strictly validate semver to prevent injection
+	pkgVersion = strings.TrimPrefix(strings.TrimSpace(pkgVersion), "v")
+	if !semverRe.MatchString(pkgVersion) {
+		log.Fatalf("Invalid package version %q: must match semantic version format (e.g. 1.0.0)", pkgVersion)
+	}
 
 	if err := os.MkdirAll(outDir, 0755); err != nil {
 		log.Fatalf("Failed to create out dir: %v", err)
@@ -48,7 +54,7 @@ func main() {
 		binName := fmt.Sprintf("goinfer-linux-%s", arch.debArch)
 		binPath := filepath.Join(outDir, binName)
 
-		cmd := exec.Command("go", "build", "-ldflags=-s -w", "-o", binPath, ".")
+		cmd := exec.Command("go", "build", "-trimpath", "-ldflags=-s -w -X main.Version="+pkgVersion, "-o", binPath, ".")
 		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+arch.debArch)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			log.Fatalf("Go build failed for %s: %v\nOutput: %s", arch.debArch, err, string(out))
@@ -83,12 +89,30 @@ func main() {
 }
 
 func buildDeb(debPath, arch, version string, binData []byte) error {
-	serviceContent, _ := os.ReadFile("packaging/systemd/goinfer.service")
-	confContent, _ := os.ReadFile("packaging/default/goinfer.conf")
-	controlTemplate, _ := os.ReadFile("packaging/debian/control")
-	postinst, _ := os.ReadFile("packaging/debian/postinst")
-	prerm, _ := os.ReadFile("packaging/debian/prerm")
-	postrm, _ := os.ReadFile("packaging/debian/postrm")
+	serviceContent, err := os.ReadFile("packaging/systemd/goinfer.service")
+	if err != nil {
+		return fmt.Errorf("read service file: %w", err)
+	}
+	confContent, err := os.ReadFile("packaging/default/goinfer.conf")
+	if err != nil {
+		return fmt.Errorf("read conf file: %w", err)
+	}
+	controlTemplate, err := os.ReadFile("packaging/debian/control")
+	if err != nil {
+		return fmt.Errorf("read control template: %w", err)
+	}
+	postinst, err := os.ReadFile("packaging/debian/postinst")
+	if err != nil {
+		return fmt.Errorf("read postinst: %w", err)
+	}
+	prerm, err := os.ReadFile("packaging/debian/prerm")
+	if err != nil {
+		return fmt.Errorf("read prerm: %w", err)
+	}
+	postrm, err := os.ReadFile("packaging/debian/postrm")
+	if err != nil {
+		return fmt.Errorf("read postrm: %w", err)
+	}
 
 	controlContent := strings.ReplaceAll(string(controlTemplate), "ARCH_PLACEHOLDER", arch)
 	controlContent = strings.ReplaceAll(controlContent, "VERSION_PLACEHOLDER", version)
@@ -99,40 +123,59 @@ func buildDeb(debPath, arch, version string, binData []byte) error {
 	gw := gzip.NewWriter(&controlBuf)
 	tw := tar.NewWriter(gw)
 
-	addTarFile(tw, "control", []byte(controlContent), 0644)
-	addTarFile(tw, "postinst", postinst, 0755)
-	addTarFile(tw, "prerm", prerm, 0755)
-	addTarFile(tw, "postrm", postrm, 0755)
-	tw.Close()
-	gw.Close()
+	for _, f := range []struct {
+		name string
+		data []byte
+		mode int64
+	}{
+		{"control", []byte(controlContent), 0644},
+		{"postinst", postinst, 0755},
+		{"prerm", prerm, 0755},
+		{"postrm", postrm, 0755},
+	} {
+		if err := addTarFile(tw, f.name, f.data, f.mode); err != nil {
+			return err
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	if err := gw.Close(); err != nil {
+		return err
+	}
 
 	// Create data.tar.gz
 	var dataBuf bytes.Buffer
 	gwData := gzip.NewWriter(&dataBuf)
 	twData := tar.NewWriter(gwData)
 
-	addTarDir(twData, "usr/")
-	addTarDir(twData, "usr/bin/")
-	addTarFile(twData, "usr/bin/goinfer", binData, 0755)
+	for _, d := range []string{
+		"usr/", "usr/bin/",
+		"lib/", "lib/systemd/", "lib/systemd/system/",
+		"etc/", "etc/goinfer/",
+		"var/", "var/lib/", "var/lib/goinfer/", "var/lib/goinfer/models/",
+		"var/log/", "var/log/goinfer/",
+	} {
+		if err := addTarDir(twData, d); err != nil {
+			return err
+		}
+	}
+	if err := addTarFile(twData, "usr/bin/goinfer", binData, 0755); err != nil {
+		return err
+	}
+	if err := addTarFile(twData, "lib/systemd/system/goinfer.service", serviceContent, 0644); err != nil {
+		return err
+	}
+	if err := addTarFile(twData, "etc/goinfer/goinfer.conf", confContent, 0644); err != nil {
+		return err
+	}
 
-	addTarDir(twData, "lib/")
-	addTarDir(twData, "lib/systemd/")
-	addTarDir(twData, "lib/systemd/system/")
-	addTarFile(twData, "lib/systemd/system/goinfer.service", serviceContent, 0644)
-
-	addTarDir(twData, "etc/")
-	addTarDir(twData, "etc/goinfer/")
-	addTarFile(twData, "etc/goinfer/goinfer.conf", confContent, 0644)
-
-	addTarDir(twData, "var/")
-	addTarDir(twData, "var/lib/")
-	addTarDir(twData, "var/lib/goinfer/")
-	addTarDir(twData, "var/lib/goinfer/models/")
-	addTarDir(twData, "var/log/")
-	addTarDir(twData, "var/log/goinfer/")
-
-	twData.Close()
-	gwData.Close()
+	if err := twData.Close(); err != nil {
+		return err
+	}
+	if err := gwData.Close(); err != nil {
+		return err
+	}
 
 	// Write Ar archive (.deb)
 	outFile, err := os.Create(debPath)
@@ -142,21 +185,24 @@ func buildDeb(debPath, arch, version string, binData []byte) error {
 	defer outFile.Close()
 
 	// Ar magic
-	outFile.WriteString("!<arch>\n")
+	if _, err := outFile.WriteString("!<arch>\n"); err != nil {
+		return err
+	}
 
-	// 1. debian-binary
-	writeArMember(outFile, "debian-binary", []byte("2.0\n"), 0644)
+	if err := writeArMember(outFile, "debian-binary", []byte("2.0\n"), 0644); err != nil {
+		return err
+	}
+	if err := writeArMember(outFile, "control.tar.gz", controlBuf.Bytes(), 0644); err != nil {
+		return err
+	}
+	if err := writeArMember(outFile, "data.tar.gz", dataBuf.Bytes(), 0644); err != nil {
+		return err
+	}
 
-	// 2. control.tar.gz
-	writeArMember(outFile, "control.tar.gz", controlBuf.Bytes(), 0644)
-
-	// 3. data.tar.gz
-	writeArMember(outFile, "data.tar.gz", dataBuf.Bytes(), 0644)
-
-	return nil
+	return outFile.Close()
 }
 
-func addTarFile(tw *tar.Writer, name string, data []byte, mode int64) {
+func addTarFile(tw *tar.Writer, name string, data []byte, mode int64) error {
 	hdr := &tar.Header{
 		Name:     name,
 		Mode:     mode,
@@ -166,11 +212,14 @@ func addTarFile(tw *tar.Writer, name string, data []byte, mode int64) {
 		Uname:    "root",
 		Gname:    "root",
 	}
-	tw.WriteHeader(hdr)
-	tw.Write(data)
+	if err := tw.WriteHeader(hdr); err != nil {
+		return err
+	}
+	_, err := tw.Write(data)
+	return err
 }
 
-func addTarDir(tw *tar.Writer, name string) {
+func addTarDir(tw *tar.Writer, name string) error {
 	hdr := &tar.Header{
 		Name:     name,
 		Mode:     0755,
@@ -179,31 +228,31 @@ func addTarDir(tw *tar.Writer, name string) {
 		Uname:    "root",
 		Gname:    "root",
 	}
-	tw.WriteHeader(hdr)
+	return tw.WriteHeader(hdr)
 }
 
-func writeArMember(w io.Writer, name string, data []byte, mode int64) {
-	// Name field: 16 bytes
+func writeArMember(w io.Writer, name string, data []byte, mode int64) error {
 	nameField := fmt.Sprintf("%-16s", name)
-	// Mtime: 12 bytes
 	mtimeField := fmt.Sprintf("%-12d", time.Now().Unix())
-	// UID: 6 bytes, GID: 6 bytes
 	uidField := fmt.Sprintf("%-6d", 0)
 	gidField := fmt.Sprintf("%-6d", 0)
-	// Mode: 8 bytes (octal with leading zero)
 	modeField := fmt.Sprintf("%-8o", mode)
-	// Size: 10 bytes
 	sizeField := fmt.Sprintf("%-10d", len(data))
-	// Trailer: 2 bytes
 	trailer := "`\n"
 
 	header := nameField + mtimeField + uidField + gidField + modeField + sizeField + trailer
-	w.Write([]byte(header))
-	w.Write(data)
-	// 2-byte alignment padding if odd length
-	if len(data)%2 != 0 {
-		w.Write([]byte("\n"))
+	if _, err := w.Write([]byte(header)); err != nil {
+		return err
 	}
+	if _, err := w.Write(data); err != nil {
+		return err
+	}
+	if len(data)%2 != 0 {
+		if _, err := w.Write([]byte("\n")); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func buildRPM(rpmPath, arch, version, binPath string) error {
@@ -218,12 +267,20 @@ func buildRPM(rpmPath, arch, version, binPath string) error {
 	defer os.RemoveAll(topDir)
 
 	for _, d := range []string{"BUILD", "RPMS", "SOURCES", "SPECS", "SRPMS"} {
-		os.MkdirAll(filepath.Join(topDir, d), 0755)
+		if err := os.MkdirAll(filepath.Join(topDir, d), 0755); err != nil {
+			return err
+		}
 	}
 
-	copyFile(binPath, filepath.Join(topDir, "SOURCES", "goinfer"))
-	copyFile("packaging/systemd/goinfer.service", filepath.Join(topDir, "SOURCES", "goinfer.service"))
-	copyFile("packaging/default/goinfer.conf", filepath.Join(topDir, "SOURCES", "goinfer.conf"))
+	if err := copyFile(binPath, filepath.Join(topDir, "SOURCES", "goinfer")); err != nil {
+		return err
+	}
+	if err := copyFile("packaging/systemd/goinfer.service", filepath.Join(topDir, "SOURCES", "goinfer.service")); err != nil {
+		return err
+	}
+	if err := copyFile("packaging/default/goinfer.conf", filepath.Join(topDir, "SOURCES", "goinfer.conf")); err != nil {
+		return err
+	}
 
 	cmd := exec.Command("rpmbuild", "--define", "_topdir "+topDir, "--define", "version "+version, "--target", arch, "-bb", "packaging/rpm/goinfer.spec")
 	if out, err := cmd.CombinedOutput(); err != nil {

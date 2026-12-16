@@ -25,6 +25,45 @@ type MemoryArena struct {
 	SSMConvOut []float32 // SSM 1D convolution output (SSMChannels, e.g. 10240)
 	SSMAlpha   []float32 // Timestep dt projection (SSMTimeStepRank, e.g. 48)
 	SSMBeta    []float32 // DeltaNet beta projection (SSMTimeStepRank, e.g. 48)
+
+	// Reusable grow-only batch buffers for prompt prefill (avoids per-request multi-MB heap churn)
+	BatchX        []float32
+	BatchXB       []float32
+	BatchQ        []float32
+	BatchK        []float32
+	BatchV        []float32
+	BatchAttnOut  []float32
+	BatchAttnProj []float32
+	BatchGate     []float32
+	BatchUp       []float32
+	BatchFFNDown  []float32
+}
+
+func growSlice(buf []float32, need int) []float32 {
+	if cap(buf) >= need {
+		return buf[:need]
+	}
+	return make([]float32, need)
+}
+
+// EnsureBatch ensures reusable prefill buffers are sized for batchSize tokens.
+func (a *MemoryArena) EnsureBatch(batchSize int, cfg ModelConfig) {
+	kvDim := cfg.KVDim()
+	a.BatchX = growSlice(a.BatchX, batchSize*cfg.Dim)
+	a.BatchXB = growSlice(a.BatchXB, batchSize*cfg.Dim)
+	a.BatchQ = growSlice(a.BatchQ, batchSize*cfg.Dim)
+	a.BatchK = growSlice(a.BatchK, batchSize*kvDim)
+	a.BatchV = growSlice(a.BatchV, batchSize*kvDim)
+	a.BatchAttnOut = growSlice(a.BatchAttnOut, batchSize*cfg.Dim)
+	a.BatchAttnProj = growSlice(a.BatchAttnProj, batchSize*cfg.Dim)
+	a.BatchGate = growSlice(a.BatchGate, batchSize*cfg.HiddenDim)
+	a.BatchFFNDown = growSlice(a.BatchFFNDown, batchSize*cfg.Dim)
+}
+
+// EnsureBatchUp ensures the optional non-fused FFN up-projection batch buffer is sized.
+func (a *MemoryArena) EnsureBatchUp(batchSize int, cfg ModelConfig) []float32 {
+	a.BatchUp = growSlice(a.BatchUp, batchSize*cfg.HiddenDim)
+	return a.BatchUp
 }
 
 // NewMemoryArena creates a pre-allocated MemoryArena according to model config.

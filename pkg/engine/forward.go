@@ -7,7 +7,6 @@ import (
 	"go-inference/pkg/metal"
 	"go-inference/pkg/quant"
 	stdmath "math"
-	"sync"
 )
 
 // Forward runs a complete autoregressive transformer forward pass for a single token at position pos.
@@ -292,10 +291,7 @@ func (e *Engine) Forward(token int, pos int, kv *KVCache) []float32 {
 						outHead := a.AttnOut[h*headDim : (h+1)*headDim]
 						for t := 0; t < activeContext; t++ {
 							vHead := kv.Value[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
-							weight := localScores[t]
-							for d := 0; d < headDim; d++ {
-								outHead[d] += weight * vHead[d]
-							}
+							quant.AxpyF32(outHead, vHead, localScores[t])
 						}
 					}
 				})
@@ -315,10 +311,7 @@ func (e *Engine) Forward(token int, pos int, kv *KVCache) []float32 {
 					outHead := a.AttnOut[h*headDim : (h+1)*headDim]
 					for t := 0; t < activeContext; t++ {
 						vHead := kv.Value[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
-						weight := scores[t]
-						for d := 0; d < headDim; d++ {
-							outHead[d] += weight * vHead[d]
-						}
+						quant.AxpyF32(outHead, vHead, scores[t])
 					}
 				}
 			}
@@ -341,10 +334,7 @@ func (e *Engine) Forward(token int, pos int, kv *KVCache) []float32 {
 				outHead := a.AttnOut[h*headDim : (h+1)*headDim]
 				for t := 0; t < activeContext; t++ {
 					vHead := vSlots[t][kvHeadIdx*headDim : (kvHeadIdx+1)*headDim]
-					weight := scores[t]
-					for d := 0; d < headDim; d++ {
-						outHead[d] += weight * vHead[d]
-					}
+					quant.AxpyF32(outHead, vHead, scores[t])
 				}
 			}
 		}
@@ -543,8 +533,9 @@ func (e *Engine) ForwardBatchAt(tokens []int, startPos int, kv *KVCache) []float
 
 	isMetal := metal.IsAvailable()
 
-	// 1. Embedding matrix (batchSize x Dim)
-	batchX := make([]float32, batchSize*cfg.Dim)
+	// 1. Reuse arena batch buffers (zero per-prefill allocations after warm-up)
+	e.Arena.EnsureBatch(batchSize, cfg)
+	batchX := e.Arena.BatchX
 	if isMetal && e.TokenEmbdBuf != nil && e.TokenEmbdTyp == int(gguf.GGMLTypeQ4_K) {
 		if err := metal.EmbedLookupQ4KBatch(batchX, e.TokenEmbdBuf, tokens, cfg.Dim); err != nil {
 			for i, tok := range tokens {
@@ -557,15 +548,15 @@ func (e *Engine) ForwardBatchAt(tokens []int, startPos int, kv *KVCache) []float
 		}
 	}
 
-	batchXB := make([]float32, batchSize*cfg.Dim)
-	batchQ := make([]float32, batchSize*cfg.Dim)
-	batchK := make([]float32, batchSize*kvDim)
-	batchV := make([]float32, batchSize*kvDim)
-	batchAttnOut := make([]float32, batchSize*cfg.Dim)
-	batchAttnProj := make([]float32, batchSize*cfg.Dim)
-	batchGate := make([]float32, batchSize*cfg.HiddenDim)
+	batchXB := e.Arena.BatchXB
+	batchQ := e.Arena.BatchQ
+	batchK := e.Arena.BatchK
+	batchV := e.Arena.BatchV
+	batchAttnOut := e.Arena.BatchAttnOut
+	batchAttnProj := e.Arena.BatchAttnProj
+	batchGate := e.Arena.BatchGate
 	var batchUp []float32
-	batchFFNDown := make([]float32, batchSize*cfg.Dim)
+	batchFFNDown := e.Arena.BatchFFNDown
 
 	attnScale := float32(1.0 / math_sqrt(float64(headDim)))
 
@@ -659,7 +650,7 @@ func (e *Engine) ForwardBatchAt(tokens []int, startPos int, kv *KVCache) []float
 			}
 		}
 
-		// Multi-head Causal Attention (zero per-token scores allocation; reuses a single max-context buffer)
+		// Multi-head Causal Attention (parallelized across batch tokens via persistent GEMV worker pool)
 		maxCtx := startPos + batchSize
 		if maxCtx > kv.MaxSeq {
 			maxCtx = kv.MaxSeq
@@ -672,56 +663,57 @@ func (e *Engine) ForwardBatchAt(tokens []int, startPos int, kv *KVCache) []float
 				kSlots[t], vSlots[t] = kv.Get(l, t)
 			}
 		}
-		scoresBuf := make([]float32, maxCtx)
-		for b := 0; b < batchSize; b++ {
-			pos := startPos + b
-			activeContext := pos + 1
-			if activeContext > kv.MaxSeq {
-				activeContext = kv.MaxSeq
-			}
-			qBase := b * cfg.Dim
-			outBase := b * cfg.Dim
-			scores := scoresBuf[:activeContext]
-
-			for h := 0; h < cfg.NumHeads; h++ {
-				qHead := batchQ[qBase+h*headDim : qBase+(h+1)*headDim]
-				kvHeadIdx := h / kvMul
-
-				if kv.Type == KVTypeF32 {
-					for t := 0; t < activeContext; t++ {
-						kHead := kv.Key[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
-						scores[t] = quant.DotVecF32(qHead, kHead) * attnScale
-					}
-				} else {
-					for t := 0; t < activeContext; t++ {
-						kHead := kSlots[t][kvHeadIdx*headDim : (kvHeadIdx+1)*headDim]
-						scores[t] = quant.DotVecF32(qHead, kHead) * attnScale
-					}
+		runAttnToken := func(startB, endB int) {
+			scoresBuf := make([]float32, maxCtx)
+			for b := startB; b < endB; b++ {
+				pos := startPos + b
+				activeContext := pos + 1
+				if activeContext > kv.MaxSeq {
+					activeContext = kv.MaxSeq
 				}
-				math.Softmax(scores)
+				qBase := b * cfg.Dim
+				outBase := b * cfg.Dim
+				scores := scoresBuf[:activeContext]
 
-				outHead := batchAttnOut[outBase+h*headDim : outBase+(h+1)*headDim]
-				for d := 0; d < headDim; d++ {
-					outHead[d] = 0
-				}
-				if kv.Type == KVTypeF32 {
-					for t := 0; t < activeContext; t++ {
-						vHead := kv.Value[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
-						weight := scores[t]
-						for d := 0; d < headDim; d++ {
-							outHead[d] += weight * vHead[d]
+				for h := 0; h < cfg.NumHeads; h++ {
+					qHead := batchQ[qBase+h*headDim : qBase+(h+1)*headDim]
+					kvHeadIdx := h / kvMul
+
+					if kv.Type == KVTypeF32 {
+						for t := 0; t < activeContext; t++ {
+							kHead := kv.Key[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
+							scores[t] = quant.DotVecF32(qHead, kHead) * attnScale
+						}
+					} else {
+						for t := 0; t < activeContext; t++ {
+							kHead := kSlots[t][kvHeadIdx*headDim : (kvHeadIdx+1)*headDim]
+							scores[t] = quant.DotVecF32(qHead, kHead) * attnScale
 						}
 					}
-				} else {
-					for t := 0; t < activeContext; t++ {
-						vHead := vSlots[t][kvHeadIdx*headDim : (kvHeadIdx+1)*headDim]
-						weight := scores[t]
-						for d := 0; d < headDim; d++ {
-							outHead[d] += weight * vHead[d]
+					math.Softmax(scores)
+
+					outHead := batchAttnOut[outBase+h*headDim : outBase+(h+1)*headDim]
+					for d := 0; d < headDim; d++ {
+						outHead[d] = 0
+					}
+					if kv.Type == KVTypeF32 {
+						for t := 0; t < activeContext; t++ {
+							vHead := kv.Value[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
+							quant.AxpyF32(outHead, vHead, scores[t])
+						}
+					} else {
+						for t := 0; t < activeContext; t++ {
+							vHead := vSlots[t][kvHeadIdx*headDim : (kvHeadIdx+1)*headDim]
+							quant.AxpyF32(outHead, vHead, scores[t])
 						}
 					}
 				}
 			}
+		}
+		if e.GEMV != nil && batchSize > 1 {
+			e.GEMV.ParallelFor(batchSize, runAttnToken)
+		} else {
+			runAttnToken(0, batchSize)
 		}
 
 		// Attention Output Projection
@@ -756,7 +748,7 @@ func (e *Engine) ForwardBatchAt(tokens []int, startPos int, kv *KVCache) []float
 		}
 		if !w.MatMulFusedGateUpBatch(batchGate, batchXB, gateName, upName, batchSize, cfg.HiddenDim, cfg.Dim) {
 			if batchUp == nil {
-				batchUp = make([]float32, batchSize*cfg.HiddenDim)
+				batchUp = e.Arena.EnsureBatchUp(batchSize, cfg)
 			}
 			if !w.MatMulBatch(batchGate, batchXB, gateName, batchSize, cfg.HiddenDim, cfg.Dim) {
 				for b := 0; b < batchSize; b++ {
@@ -831,68 +823,129 @@ func (e *Engine) ForwardLayerRange(x []float32, startLayer, endLayer int, pos in
 	attnScale := float32(1.0 / math_sqrt(float64(headDim)))
 
 	for l := startLayer; l <= endLayer; l++ {
-		attnNormW := w.Get1DWeight(fmt.Sprintf("blk.%d.attn_norm.weight", l), cfg.Dim)
-		math.RMSNorm(a.XB, a.X, attnNormW, cfg.Eps)
-
-		w.MatMul(e.GEMV, a.Q, a.XB, fmt.Sprintf("blk.%d.attn_q.weight", l), cfg.Dim, cfg.Dim)
-		w.MatMul(e.GEMV, a.K, a.XB, fmt.Sprintf("blk.%d.attn_k.weight", l), kvDim, cfg.Dim)
-		w.MatMul(e.GEMV, a.V, a.XB, fmt.Sprintf("blk.%d.attn_v.weight", l), kvDim, cfg.Dim)
-
-		for h := 0; h < cfg.NumHeads; h++ {
-			math.ApplyRoPE(a.Q[h*headDim:(h+1)*headDim], pos, headDim, cfg.RopeTheta)
+		var lw *LayerWeightsCache
+		if l < len(e.LayerWeights) {
+			lw = &e.LayerWeights[l]
 		}
-		for h := 0; h < cfg.NumKVHeads; h++ {
-			math.ApplyRoPE(a.K[h*headDim:(h+1)*headDim], pos, headDim, cfg.RopeTheta)
+		if lw != nil {
+			math.RMSNorm(a.XB, a.X, lw.AttnNorm, cfg.Eps)
+			w.MatMulResolved(e.GEMV, a.Q, a.XB, &lw.WQ, cfg.Dim, cfg.Dim)
+			w.MatMulResolved(e.GEMV, a.K, a.XB, &lw.WK, kvDim, cfg.Dim)
+			w.MatMulResolved(e.GEMV, a.V, a.XB, &lw.WV, kvDim, cfg.Dim)
+			for i, b := range lw.BQ {
+				a.Q[i] += b
+			}
+			for i, b := range lw.BK {
+				a.K[i] += b
+			}
+			for i, b := range lw.BV {
+				a.V[i] += b
+			}
+		} else {
+			attnNormW := w.Get1DWeight(fmt.Sprintf("blk.%d.attn_norm.weight", l), cfg.Dim)
+			math.RMSNorm(a.XB, a.X, attnNormW, cfg.Eps)
+
+			w.MatMul(e.GEMV, a.Q, a.XB, fmt.Sprintf("blk.%d.attn_q.weight", l), cfg.Dim, cfg.Dim)
+			w.MatMul(e.GEMV, a.K, a.XB, fmt.Sprintf("blk.%d.attn_k.weight", l), kvDim, cfg.Dim)
+			w.MatMul(e.GEMV, a.V, a.XB, fmt.Sprintf("blk.%d.attn_v.weight", l), kvDim, cfg.Dim)
+		}
+
+		if e.RoPE != nil {
+			for h := 0; h < cfg.NumHeads; h++ {
+				e.RoPE.Apply(a.Q[h*headDim:(h+1)*headDim], pos)
+			}
+			for h := 0; h < cfg.NumKVHeads; h++ {
+				e.RoPE.Apply(a.K[h*headDim:(h+1)*headDim], pos)
+			}
+		} else {
+			for h := 0; h < cfg.NumHeads; h++ {
+				math.ApplyRoPE(a.Q[h*headDim:(h+1)*headDim], pos, headDim, cfg.RopeTheta)
+			}
+			for h := 0; h < cfg.NumKVHeads; h++ {
+				math.ApplyRoPE(a.K[h*headDim:(h+1)*headDim], pos, headDim, cfg.RopeTheta)
+			}
 		}
 
 		slot := pos % kv.MaxSeq
-		cacheOffset := slot * kvDim
-		copy(kv.Key[l][cacheOffset:cacheOffset+kvDim], a.K)
-		copy(kv.Value[l][cacheOffset:cacheOffset+kvDim], a.V)
+		if kv.Type == KVTypeF32 {
+			cacheOffset := slot * kvDim
+			copy(kv.Key[l][cacheOffset:cacheOffset+kvDim], a.K)
+			copy(kv.Value[l][cacheOffset:cacheOffset+kvDim], a.V)
+		} else {
+			kv.Write(l, slot, a.K, a.V)
+		}
 
 		for i := range a.AttnOut {
 			a.AttnOut[i] = 0
 		}
 
-		for h := 0; h < cfg.NumHeads; h++ {
-			qHead := a.Q[h*headDim : (h+1)*headDim]
-			kvHeadIdx := h / kvMul
-			scores := a.AttnScores[:activeContext]
+		if kv.Type == KVTypeF32 {
+			for h := 0; h < cfg.NumHeads; h++ {
+				qHead := a.Q[h*headDim : (h+1)*headDim]
+				kvHeadIdx := h / kvMul
+				scores := a.AttnScores[:activeContext]
 
-			for t := 0; t < activeContext; t++ {
-				kHead := kv.Key[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
-				var dot float32
-				for d := 0; d < headDim; d++ {
-					dot += qHead[d] * kHead[d]
+				for t := 0; t < activeContext; t++ {
+					kHead := kv.Key[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
+					scores[t] = quant.DotVecF32(qHead, kHead) * attnScale
 				}
-				scores[t] = dot * attnScale
+
+				math.Softmax(scores)
+
+				outHead := a.AttnOut[h*headDim : (h+1)*headDim]
+				for t := 0; t < activeContext; t++ {
+					vHead := kv.Value[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
+					quant.AxpyF32(outHead, vHead, scores[t])
+				}
 			}
-
-			math.Softmax(scores)
-
-			outHead := a.AttnOut[h*headDim : (h+1)*headDim]
+		} else {
+			kSlots := make([][]float32, activeContext)
+			vSlots := make([][]float32, activeContext)
 			for t := 0; t < activeContext; t++ {
-				weight := scores[t]
-				vHead := kv.Value[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
-				for d := 0; d < headDim; d++ {
-					outHead[d] += weight * vHead[d]
+				kSlots[t], vSlots[t] = kv.Get(l, t)
+			}
+			for h := 0; h < cfg.NumHeads; h++ {
+				qHead := a.Q[h*headDim : (h+1)*headDim]
+				kvHeadIdx := h / kvMul
+				scores := a.AttnScores[:activeContext]
+				for t := 0; t < activeContext; t++ {
+					kHead := kSlots[t][kvHeadIdx*headDim : (kvHeadIdx+1)*headDim]
+					scores[t] = quant.DotVecF32(qHead, kHead) * attnScale
+				}
+				math.Softmax(scores)
+				outHead := a.AttnOut[h*headDim : (h+1)*headDim]
+				for t := 0; t < activeContext; t++ {
+					vHead := vSlots[t][kvHeadIdx*headDim : (kvHeadIdx+1)*headDim]
+					quant.AxpyF32(outHead, vHead, scores[t])
 				}
 			}
 		}
 
-		w.MatMul(e.GEMV, a.AttnProj, a.AttnOut, fmt.Sprintf("blk.%d.attn_output.weight", l), cfg.Dim, cfg.Dim)
+		if lw != nil {
+			w.MatMulResolved(e.GEMV, a.AttnProj, a.AttnOut, &lw.WO, cfg.Dim, cfg.Dim)
+		} else {
+			w.MatMul(e.GEMV, a.AttnProj, a.AttnOut, fmt.Sprintf("blk.%d.attn_output.weight", l), cfg.Dim, cfg.Dim)
+		}
 		for i := 0; i < cfg.Dim; i++ {
 			a.X[i] += a.AttnProj[i]
 		}
 
-		ffnNormW := w.Get1DWeight(fmt.Sprintf("blk.%d.ffn_norm.weight", l), cfg.Dim)
-		math.RMSNorm(a.XB, a.X, ffnNormW, cfg.Eps)
+		if lw != nil {
+			math.RMSNorm(a.XB, a.X, lw.FFNNorm, cfg.Eps)
+			w.MatMulResolved(e.GEMV, a.Gate, a.XB, &lw.FFNGate, cfg.HiddenDim, cfg.Dim)
+			w.MatMulResolved(e.GEMV, a.Up, a.XB, &lw.FFNUp, cfg.HiddenDim, cfg.Dim)
+			math.SwiGLU(a.Gate, a.Up, cfg.HiddenDim)
+			w.MatMulResolved(e.GEMV, a.FFNDown, a.Gate, &lw.FFNDown, cfg.Dim, cfg.HiddenDim)
+		} else {
+			ffnNormW := w.Get1DWeight(fmt.Sprintf("blk.%d.ffn_norm.weight", l), cfg.Dim)
+			math.RMSNorm(a.XB, a.X, ffnNormW, cfg.Eps)
 
-		w.MatMul(e.GEMV, a.Gate, a.XB, fmt.Sprintf("blk.%d.ffn_gate.weight", l), cfg.HiddenDim, cfg.Dim)
-		w.MatMul(e.GEMV, a.Up, a.XB, fmt.Sprintf("blk.%d.ffn_up.weight", l), cfg.HiddenDim, cfg.Dim)
-		math.SwiGLU(a.Gate, a.Up, cfg.HiddenDim)
+			w.MatMul(e.GEMV, a.Gate, a.XB, fmt.Sprintf("blk.%d.ffn_gate.weight", l), cfg.HiddenDim, cfg.Dim)
+			w.MatMul(e.GEMV, a.Up, a.XB, fmt.Sprintf("blk.%d.ffn_up.weight", l), cfg.HiddenDim, cfg.Dim)
+			math.SwiGLU(a.Gate, a.Up, cfg.HiddenDim)
 
-		w.MatMul(e.GEMV, a.FFNDown, a.Gate, fmt.Sprintf("blk.%d.ffn_down.weight", l), cfg.Dim, cfg.HiddenDim)
+			w.MatMul(e.GEMV, a.FFNDown, a.Gate, fmt.Sprintf("blk.%d.ffn_down.weight", l), cfg.Dim, cfg.HiddenDim)
+		}
 		for i := 0; i < cfg.Dim; i++ {
 			a.X[i] += a.FFNDown[i]
 		}
@@ -992,78 +1045,84 @@ func (e *Engine) forwardQwen35SSMLayer(l int, a *MemoryArena, kv *KVCache, cfg M
 
 	ssmNormW := w.Get1DWeight(fmt.Sprintf("blk.%d.ssm_norm.weight", l), ssmState)
 
-	for h := 0; h < numHeads; h++ {
-		g := h % ssmGroups // Group index in [0, 16) mapped modulo ssmGroups (matches llama.cpp)
-		qHead := qVec[g*ssmState : (g+1)*ssmState]
-		kHead := kVec[g*ssmState : (g+1)*ssmState]
-		vHead := vVec[h*ssmState : (h+1)*ssmState]
-		outHead := a.SSMOut[h*ssmState : (h+1)*ssmState]
+	// Parallelized DeltaNet SSM update across heads using persistent GEMV worker pool
+	runSSMHeads := func(startH, endH int) {
+		kScaled := make([]float32, ssmState)
+		qScaled := make([]float32, ssmState)
+		invSqrtState := 1.0 / stdmath.Sqrt(float64(ssmState))
 
-		// Q L2-norm with 1/sqrt(ssm_state) scaling; K L2-norm
-		var qSq float32 = 0
-		var kSq float32 = 0
-		for i := 0; i < ssmState; i++ {
-			qSq += qHead[i] * qHead[i]
-			kSq += kHead[i] * kHead[i]
-		}
-		invQ := float32(1.0 / (stdmath.Sqrt(float64(qSq)+1e-6) * stdmath.Sqrt(float64(ssmState))))
-		invK := float32(1.0 / stdmath.Sqrt(float64(kSq)+1e-6))
+		for h := startH; h < endH; h++ {
+			g := h % ssmGroups // Group index in [0, 16) mapped modulo ssmGroups (matches llama.cpp)
+			qHead := qVec[g*ssmState : (g+1)*ssmState]
+			kHead := kVec[g*ssmState : (g+1)*ssmState]
+			vHead := vVec[h*ssmState : (h+1)*ssmState]
+			outHead := a.SSMOut[h*ssmState : (h+1)*ssmState]
 
-		// Decay factor = exp(dt * A)
-		decay := float32(1.0)
-		if ssmA != nil && h < len(ssmA) {
-			decay = float32(stdmath.Exp(float64(dt[h] * ssmA[h])))
-		}
-
-		betaVal := float32(1.0 / (1.0 + stdmath.Exp(float64(-a.SSMBeta[h]))))
-
-		if kv.SSM != nil && l < len(kv.SSM.SSMState) {
-			stateHead := kv.SSM.SSMState[l][h*ssmState*ssmState : (h+1)*ssmState*ssmState]
+			// Q L2-norm with 1/sqrt(ssm_state) scaling; K L2-norm
+			var qSq float32 = 0
+			var kSq float32 = 0
 			for i := 0; i < ssmState; i++ {
-				sRow := stateHead[i*ssmState : (i+1)*ssmState]
-				// 1. Decay state first (matches upstream llama.cpp)
-				for j := 0; j < ssmState; j++ {
-					sRow[j] *= decay
-				}
-				// 2. Memory retrieval on decayed state
-				var kvMem float32 = 0
-				for j := 0; j < ssmState; j++ {
-					kvMem += sRow[j] * (kHead[j] * invK)
-				}
-				// 3. Error delta
-				delta := (vHead[i] - kvMem) * betaVal
-				// 4. Update state and output projection
-				var yVal float32 = 0
-				for j := 0; j < ssmState; j++ {
-					kj := kHead[j] * invK
-					qj := qHead[j] * invQ
-					s := sRow[j] + delta*kj
-					sRow[j] = s
-					yVal += s * qj
-				}
-				outHead[i] = yVal
+				qSq += qHead[i] * qHead[i]
+				kSq += kHead[i] * kHead[i]
 			}
-		} else {
-			// Stateless fallback
-			dot := float32(0)
-			for j := 0; j < ssmState; j++ {
-				dot += (kHead[j] * invK) * (qHead[j] * invQ)
-			}
+			invQ := float32(invSqrtState / stdmath.Sqrt(float64(qSq)+1e-6))
+			invK := float32(1.0 / stdmath.Sqrt(float64(kSq)+1e-6))
 			for i := 0; i < ssmState; i++ {
-				outHead[i] = vHead[i] * betaVal * dot
+				kScaled[i] = kHead[i] * invK
+				qScaled[i] = qHead[i] * invQ
+			}
+
+			// Decay factor = exp(dt * A)
+			decay := float32(1.0)
+			if ssmA != nil && h < len(ssmA) {
+				decay = float32(stdmath.Exp(float64(dt[h] * ssmA[h])))
+			}
+
+			betaVal := float32(1.0 / (1.0 + stdmath.Exp(float64(-a.SSMBeta[h]))))
+
+			if kv.SSM != nil && l < len(kv.SSM.SSMState) {
+				stateHead := kv.SSM.SSMState[l][h*ssmState*ssmState : (h+1)*ssmState*ssmState]
+				for i := 0; i < ssmState; i++ {
+					sRow := stateHead[i*ssmState : (i+1)*ssmState]
+					// Fused decay + memory retrieval pass over sRow (halves memory passes)
+					var kvMem float32 = 0
+					for j := 0; j < ssmState; j++ {
+						s := sRow[j] * decay
+						sRow[j] = s
+						kvMem += s * kScaled[j]
+					}
+					delta := (vHead[i] - kvMem) * betaVal
+					var yVal float32 = 0
+					for j := 0; j < ssmState; j++ {
+						s := sRow[j] + delta*kScaled[j]
+						sRow[j] = s
+						yVal += s * qScaled[j]
+					}
+					outHead[i] = yVal
+				}
+			} else {
+				dot := quant.DotVecF32(kScaled, qScaled)
+				for i := 0; i < ssmState; i++ {
+					outHead[i] = vHead[i] * betaVal * dot
+				}
+			}
+
+			// Apply ssm_norm on head output
+			math.RMSNorm(outHead, outHead, ssmNormW, cfg.Eps)
+
+			// Gate with SiLU(gate)
+			for i := 0; i < ssmState; i++ {
+				gIdx := h*ssmState + i
+				gVal := a.SSMGate[gIdx]
+				siluGate := gVal / (1.0 + float32(stdmath.Exp(float64(-gVal))))
+				outHead[i] *= siluGate
 			}
 		}
-
-		// Apply ssm_norm on head output
-		math.RMSNorm(outHead, outHead, ssmNormW, cfg.Eps)
-
-		// Gate with SiLU(gate)
-		for i := 0; i < ssmState; i++ {
-			gIdx := h*ssmState + i
-			gVal := a.SSMGate[gIdx]
-			siluGate := gVal / (1.0 + float32(stdmath.Exp(float64(-gVal))))
-			outHead[i] *= siluGate
-		}
+	}
+	if e.GEMV != nil && numHeads > 1 {
+		e.GEMV.ParallelFor(numHeads, runSSMHeads)
+	} else {
+		runSSMHeads(0, numHeads)
 	}
 
 	// 6. SSM Output projection back to Dim (6144 -> 5120)
@@ -1319,108 +1378,96 @@ func (e *Engine) forwardBatchQwen35(tokens []int, startPos int, kv *KVCache, cfg
 					ssmInner, ssmState, ssmGroups, ssmRank, cfg.Eps, batchSize, ssmChannels,
 				)
 			} else {
-				// Parallelized DeltaNet SSM Recurrence across heads
-				numWorkers := 8
-				headsPerWorker := (ssmRank + numWorkers - 1) / numWorkers
-				var wg sync.WaitGroup
+				// Parallelized DeltaNet SSM Recurrence across heads using persistent GEMV worker pool
+				runBatchSSM := func(sH, eH int) {
+					localDt := make([]float32, ssmRank)
+					kScaled := make([]float32, ssmState)
+					qScaled := make([]float32, ssmState)
+					invSqrtState := 1.0 / stdmath.Sqrt(float64(ssmState))
 
-				for wId := 0; wId < numWorkers; wId++ {
-					startH := wId * headsPerWorker
-					endH := startH + headsPerWorker
-					if endH > ssmRank {
-						endH = ssmRank
-					}
-					if startH >= endH {
-						continue
-					}
+					for b := 0; b < batchSize; b++ {
+						alpha := batchSSMAlpha[b*ssmRank : (b+1)*ssmRank]
+						beta := batchSSMBeta[b*ssmRank : (b+1)*ssmRank]
+						gate := batchSSMGate[b*ssmInner : (b+1)*ssmInner]
+						convOut := batchSSMConvOut[b*ssmChannels : (b+1)*ssmChannels]
+						ssmOut := batchSSMOut[b*ssmInner : (b+1)*ssmInner]
 
-					wg.Add(1)
-					go func(sH, eH int) {
-						defer wg.Done()
-						localDt := make([]float32, ssmRank)
-						kScaled := make([]float32, ssmState)
-						qScaled := make([]float32, ssmState)
+						for h := sH; h < eH; h++ {
+							val := float64(alpha[h])
+							if dtBias != nil && h < len(dtBias) {
+								val += float64(dtBias[h])
+							}
+							if val > 20.0 {
+								localDt[h] = float32(val)
+							} else {
+								localDt[h] = float32(stdmath.Log(1.0 + stdmath.Exp(val)))
+							}
 
-						for b := 0; b < batchSize; b++ {
-							alpha := batchSSMAlpha[b*ssmRank : (b+1)*ssmRank]
-							beta := batchSSMBeta[b*ssmRank : (b+1)*ssmRank]
-							gate := batchSSMGate[b*ssmInner : (b+1)*ssmInner]
-							convOut := batchSSMConvOut[b*ssmChannels : (b+1)*ssmChannels]
-							ssmOut := batchSSMOut[b*ssmInner : (b+1)*ssmInner]
+							g := h % ssmGroups
+							qBase := 0
+							kBase := ssmGroups * ssmState
+							vBase := 2 * ssmGroups * ssmState
 
-							for h := sH; h < eH; h++ {
-								val := float64(alpha[h])
-								if dtBias != nil && h < len(dtBias) {
-									val += float64(dtBias[h])
-								}
-								if val > 20.0 {
-									localDt[h] = float32(val)
-								} else {
-									localDt[h] = float32(stdmath.Log(1.0 + stdmath.Exp(val)))
-								}
+							qHead := convOut[qBase+g*ssmState : qBase+(g+1)*ssmState]
+							kHead := convOut[kBase+g*ssmState : kBase+(g+1)*ssmState]
+							vHead := convOut[vBase+h*ssmState : vBase+(h+1)*ssmState]
+							outHead := ssmOut[h*ssmState : (h+1)*ssmState]
 
-								g := h % ssmGroups
-								qBase := 0
-								kBase := ssmGroups * ssmState
-								vBase := 2 * ssmGroups * ssmState
+							var qSq float32 = 0
+							var kSq float32 = 0
+							for i := 0; i < ssmState; i++ {
+								qSq += qHead[i] * qHead[i]
+								kSq += kHead[i] * kHead[i]
+							}
+							invQ := float32(invSqrtState / stdmath.Sqrt(float64(qSq)+1e-6))
+							invK := float32(1.0 / stdmath.Sqrt(float64(kSq)+1e-6))
 
-								qHead := convOut[qBase+g*ssmState : qBase+(g+1)*ssmState]
-								kHead := convOut[kBase+g*ssmState : kBase+(g+1)*ssmState]
-								vHead := convOut[vBase+h*ssmState : vBase+(h+1)*ssmState]
-								outHead := ssmOut[h*ssmState : (h+1)*ssmState]
+							for i := 0; i < ssmState; i++ {
+								kScaled[i] = kHead[i] * invK
+								qScaled[i] = qHead[i] * invQ
+							}
 
-								var qSq float32 = 0
-								var kSq float32 = 0
+							decay := float32(1.0)
+							if ssmA != nil && h < len(ssmA) {
+								decay = float32(stdmath.Exp(float64(localDt[h] * ssmA[h])))
+							}
+							betaVal := float32(1.0 / (1.0 + stdmath.Exp(float64(-beta[h]))))
+
+							if kv.SSM != nil && l < len(kv.SSM.SSMState) {
+								stateHead := kv.SSM.SSMState[l][h*ssmState*ssmState : (h+1)*ssmState*ssmState]
 								for i := 0; i < ssmState; i++ {
-									qSq += qHead[i] * qHead[i]
-									kSq += kHead[i] * kHead[i]
-								}
-								invQ := float32(1.0 / (stdmath.Sqrt(float64(qSq)+1e-6) * stdmath.Sqrt(float64(ssmState))))
-								invK := float32(1.0 / stdmath.Sqrt(float64(kSq)+1e-6))
-
-								for i := 0; i < ssmState; i++ {
-									kScaled[i] = kHead[i] * invK
-									qScaled[i] = qHead[i] * invQ
-								}
-
-								decay := float32(1.0)
-								if ssmA != nil && h < len(ssmA) {
-									decay = float32(stdmath.Exp(float64(localDt[h] * ssmA[h])))
-								}
-								betaVal := float32(1.0 / (1.0 + stdmath.Exp(float64(-beta[h]))))
-
-								if kv.SSM != nil && l < len(kv.SSM.SSMState) {
-									stateHead := kv.SSM.SSMState[l][h*ssmState*ssmState : (h+1)*ssmState*ssmState]
-									for i := 0; i < ssmState; i++ {
-										sRow := stateHead[i*ssmState : (i+1)*ssmState]
-										var kvMem float32 = 0
-										for j := 0; j < ssmState; j++ {
-											s := sRow[j] * decay
-											sRow[j] = s
-											kvMem += s * kScaled[j]
-										}
-										delta := (vHead[i] - kvMem) * betaVal
-										var yVal float32 = 0
-										for j := 0; j < ssmState; j++ {
-											s := sRow[j] + delta*kScaled[j]
-											sRow[j] = s
-											yVal += s * qScaled[j]
-										}
-										outHead[i] = yVal
+									sRow := stateHead[i*ssmState : (i+1)*ssmState]
+									var kvMem float32 = 0
+									for j := 0; j < ssmState; j++ {
+										s := sRow[j] * decay
+										sRow[j] = s
+										kvMem += s * kScaled[j]
 									}
-								}
-
-								math.RMSNorm(outHead, outHead, ssmNormW, cfg.Eps)
-								for i := 0; i < ssmState; i++ {
-									gVal := gate[h*ssmState+i]
-									siluGate := gVal / (1.0 + float32(stdmath.Exp(float64(-gVal))))
-									outHead[i] *= siluGate
+									delta := (vHead[i] - kvMem) * betaVal
+									var yVal float32 = 0
+									for j := 0; j < ssmState; j++ {
+										s := sRow[j] + delta*kScaled[j]
+										sRow[j] = s
+										yVal += s * qScaled[j]
+									}
+									outHead[i] = yVal
 								}
 							}
+
+							math.RMSNorm(outHead, outHead, ssmNormW, cfg.Eps)
+							for i := 0; i < ssmState; i++ {
+								gVal := gate[h*ssmState+i]
+								siluGate := gVal / (1.0 + float32(stdmath.Exp(float64(-gVal))))
+								outHead[i] *= siluGate
+							}
 						}
-					}(startH, endH)
+					}
 				}
-				wg.Wait()
+				if e.GEMV != nil && ssmRank > 1 {
+					e.GEMV.ParallelFor(ssmRank, runBatchSSM)
+				} else {
+					runBatchSSM(0, ssmRank)
+				}
 			}
 
 			// D. Output Projection back to Dim
@@ -1490,43 +1537,29 @@ func (e *Engine) forwardBatchQwen35(tokens []int, startPos int, kv *KVCache, cfg
 						attnOutB[i] = 0
 					}
 
-					numAttnWorkers := 4
-					headsPerWorker := (cfg.NumHeads + numAttnWorkers - 1) / numAttnWorkers
-					var attnWg sync.WaitGroup
-					for wId := 0; wId < numAttnWorkers; wId++ {
-						sH := wId * headsPerWorker
-						eH := sH + headsPerWorker
-						if eH > cfg.NumHeads {
-							eH = cfg.NumHeads
-						}
-						if sH >= eH {
-							continue
-						}
-						attnWg.Add(1)
-						go func(startH, endH int) {
-							defer attnWg.Done()
-							scores := make([]float32, activeContext)
-							for h := startH; h < endH; h++ {
-								qh := qB[h*headDim : (h+1)*headDim]
-								kvHeadIdx := h / kvMul
-								for t := 0; t < activeContext; t++ {
-									kHead := kv.Key[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
-									scores[t] = quant.DotVecF32(qh, kHead) * attnScale
-								}
-								math.Softmax(scores)
-
-								outHead := attnOutB[h*headDim : (h+1)*headDim]
-								for t := 0; t < activeContext; t++ {
-									vHead := kv.Value[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
-									wVal := scores[t]
-									for d := 0; d < headDim; d++ {
-										outHead[d] += wVal * vHead[d]
-									}
-								}
+					runQwenAttn := func(startH, endH int) {
+						scores := make([]float32, activeContext)
+						for h := startH; h < endH; h++ {
+							qh := qB[h*headDim : (h+1)*headDim]
+							kvHeadIdx := h / kvMul
+							for t := 0; t < activeContext; t++ {
+								kHead := kv.Key[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
+								scores[t] = quant.DotVecF32(qh, kHead) * attnScale
 							}
-						}(sH, eH)
+							math.Softmax(scores)
+
+							outHead := attnOutB[h*headDim : (h+1)*headDim]
+							for t := 0; t < activeContext; t++ {
+								vHead := kv.Value[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
+								quant.AxpyF32(outHead, vHead, scores[t])
+							}
+						}
 					}
-					attnWg.Wait()
+					if e.GEMV != nil && cfg.NumHeads > 1 {
+						e.GEMV.ParallelFor(cfg.NumHeads, runQwenAttn)
+					} else {
+						runQwenAttn(0, cfg.NumHeads)
+					}
 
 					// Post-attention output gating
 					for i := 0; i < attnDim; i++ {

@@ -132,15 +132,10 @@ func main() {
 		apiKey = os.Getenv("GO_INFER_API_KEY")
 	}
 
-	// 1. Runtime Guardrails Rules file loading
+	// 1. Runtime Guardrails Rules file loading (only when explicitly configured; defaults are embedded)
 	rulesPath := guardrailsRulesPath
 	if rulesPath == "" {
 		rulesPath = constitutionPath
-	}
-	if rulesPath == "" {
-		if _, err := os.Stat("configs/guardrails.txt"); err == nil {
-			rulesPath = "configs/guardrails.txt"
-		}
 	}
 	if rulesPath != "" {
 		laws, err := guardrails.LoadConstitutionFromFile(rulesPath)
@@ -148,21 +143,12 @@ func main() {
 			log.Fatalf("Failed to load guardrails rules from %s: %v", rulesPath, err)
 		}
 		log.Printf("Loaded runtime guardrails rules (%d rules) from: %s", len(laws), rulesPath)
-		if guardrailsRulesPath != "" || constitutionPath != "" {
-			enableGuardrails = true
-		}
+		enableGuardrails = true
 	}
 
-	// 2. Runtime UI Personas file loading
+	// 2. Runtime UI Personas file loading (only when explicitly configured; defaults are embedded)
 	var loadedPersonas []server.Persona
 	pPath := personasPath
-	if pPath == "" {
-		if _, err := os.Stat("configs/personas.json"); err == nil {
-			pPath = "configs/personas.json"
-		} else if _, err := os.Stat("configs/personas.txt"); err == nil {
-			pPath = "configs/personas.txt"
-		}
-	}
 	if pPath != "" {
 		pList, err := server.LoadPersonasFromFile(pPath)
 		if err != nil {

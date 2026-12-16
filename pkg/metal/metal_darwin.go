@@ -66,6 +66,17 @@ func ReleaseBuffer(buf unsafe.Pointer) {
 	}
 }
 
+// ReadFinalXB copies the GPU-resident post-RMSNorm activation vector (g_buf_xb) into dst.
+func ReadFinalXB(dst []float32) error {
+	if !IsAvailable() || len(dst) == 0 {
+		return errUnsupported
+	}
+	if ret := C.metal_read_final_xb((*C.float)(unsafe.Pointer(&dst[0])), C.uint32_t(len(dst))); ret != 0 {
+		return fmt.Errorf("metal_read_final_xb failed: %d", int(ret))
+	}
+	return nil
+}
+
 // LayerWeights holds persistent GPU buffer handles for a single transformer layer.
 type LayerWeights struct {
 	WQBuf, WKBuf, WVBuf, WOBuf          unsafe.Pointer

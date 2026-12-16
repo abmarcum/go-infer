@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"go-inference/pkg/metal"
 	"math"
 )
 
@@ -24,10 +25,15 @@ func (e *Engine) Embed(prompt string) ([]float32, int, error) {
 	kv := e.NewKVCache()
 	dim := e.Config.Dim
 	accum := make([]float32, dim)
+	isMetal := metal.IsAvailable()
 
 	// Forward through layers and accumulate activations
 	for pos, tok := range tokens {
 		e.Forward(tok, pos, kv)
+		// When running the GPU-resident fast path, pull the final normalized activation back from Metal.
+		if isMetal {
+			_ = metal.ReadFinalXB(e.Arena.XB)
+		}
 		// e.Arena.XB contains the post-layer / normalized activation for this token
 		for i := 0; i < dim; i++ {
 			accum[i] += e.Arena.XB[i]

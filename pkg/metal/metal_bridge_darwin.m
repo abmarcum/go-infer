@@ -3329,13 +3329,34 @@ static inline int run_gemv(id<MTLComputePipelineState> pipeline,
     return 0;
 }
 
-metal_buffer_t metal_create_buffer(const void* ptr, size_t bytes) {
-    if (!metal_is_available() || !ptr || bytes == 0) return NULL;
+static inline id<MTLBuffer> wrap_readonly_buffer(const void* ptr, size_t bytes) {
+    if (!g_device || !ptr || bytes == 0) return nil;
+    // Prefer zero-copy when pointer & size meet Apple Silicon page-alignment requirements;
+    // fall back to shared copy for unaligned slices (e.g. 1D norm weights or Go heap slices).
     id<MTLBuffer> buf = [g_device newBufferWithBytesNoCopy:(void*)ptr
                                                     length:bytes
                                                    options:MTLResourceStorageModeShared
                                                deallocator:nil];
+    if (!buf) {
+        buf = [g_device newBufferWithBytes:ptr
+                                    length:bytes
+                                   options:MTLResourceStorageModeShared];
+    }
+    return buf;
+}
+
+metal_buffer_t metal_create_buffer(const void* ptr, size_t bytes) {
+    if (!metal_is_available() || !ptr || bytes == 0) return NULL;
+    id<MTLBuffer> buf = wrap_readonly_buffer(ptr, bytes);
     return (__bridge_retained void*)buf;
+}
+
+int metal_read_final_xb(float* dst, uint32_t dim) {
+    if (!metal_is_available() || !g_buf_xb || !dst || dim == 0) return -1;
+    size_t nbytes = (size_t)dim * sizeof(float);
+    if ([g_buf_xb length] < nbytes) return -2;
+    memcpy(dst, g_buf_xb.contents, nbytes);
+    return 0;
 }
 
 void metal_release_buffer(metal_buffer_t buf) {

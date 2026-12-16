@@ -44,6 +44,7 @@ void metal_reset_ssm_state(void);
 typedef void* metal_buffer_t;
 metal_buffer_t metal_create_buffer(const void* ptr, size_t bytes);
 void metal_release_buffer(metal_buffer_t buf);
+int metal_read_final_xb(float* dst, uint32_t dim);
 
 // Direct Buffer GEMV and GEMM (zero runtime buffer wrapping)
 int metal_gemv_buf(int quant_type, float* y, const float* x, metal_buffer_t w_buf, uint32_t rows, uint32_t cols);

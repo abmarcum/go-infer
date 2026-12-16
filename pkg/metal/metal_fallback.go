@@ -176,6 +176,10 @@ func CreateBuffer(ptr unsafe.Pointer, bytes int) unsafe.Pointer {
 
 func ReleaseBuffer(buf unsafe.Pointer) {}
 
+func ReadFinalXB(dst []float32) error {
+	return errUnsupported
+}
+
 func MatMulBuf(quantType int, y, x []float32, wBuf unsafe.Pointer, rows, cols int) error {
 	return errUnsupported
 }

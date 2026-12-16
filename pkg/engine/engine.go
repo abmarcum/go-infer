@@ -36,6 +36,7 @@ type Engine struct {
 	OutWeightTyp             int
 	TokenEmbdBuf             unsafe.Pointer
 	TokenEmbdTyp             int
+	KVType                   KVCacheType
 	PrefixCache              *PrefixCache
 	mu                       sync.Mutex
 }
@@ -386,8 +387,21 @@ func LoadModel(filePath string, numThreads int) (*Engine, error) {
 		OutWeightTyp:             outWeightTyp,
 		TokenEmbdBuf:             tokenEmbdBuf,
 		TokenEmbdTyp:             tokenEmbdTyp,
+		KVType:                   KVTypeF32,
 		PrefixCache:              NewPrefixCache(32),
 	}, nil
+}
+
+// SetKVType configures the KV-cache storage precision used by NewKVCache ("f32", "q8_0", or "q4_0").
+func (e *Engine) SetKVType(kvType string) {
+	switch strings.ToLower(strings.TrimSpace(kvType)) {
+	case "q8_0":
+		e.KVType = KVTypeQ8_0
+	case "q4_0":
+		e.KVType = KVTypeQ4_0
+	default:
+		e.KVType = KVTypeF32
+	}
 }
 
 // Close frees model resources and memory mappings.
@@ -413,15 +427,13 @@ func (e *Engine) Close() error {
 	return nil
 }
 
-// NewKVCache allocates a KV cache suited for this engine's model with default F32 precision.
+// NewKVCache allocates a KV cache suited for this engine's model using the configured KVType precision.
 func (e *Engine) NewKVCache() *KVCache {
-	kv := NewKVCache(e.Config.NumLayers, e.Config.SeqLen, e.Config.KVDim())
-	if e.Config.Architecture == "qwen35" {
-		ssmChannels := e.Config.SSMInnerSize + 2*e.Config.SSMGroupCount*e.Config.SSMStateSize
-		kv.InitSSM(e.Config.NumLayers, e.Config.SSMConvKernel, ssmChannels, e.Config.SSMInnerSize, e.Config.SSMStateSize)
-		metal.ResetSSMState()
+	kvType := e.KVType
+	if kvType == "" {
+		kvType = KVTypeF32
 	}
-	return kv
+	return e.NewQuantizedKVCache(kvType)
 }
 
 // NewQuantizedKVCache allocates a KV cache with the specified precision type (f32, q8_0, q4_0).

@@ -262,54 +262,85 @@ func (e *Engine) Forward(token int, pos int, kv *KVCache) []float32 {
 			}
 		}
 
-		// Store into KV cache
+		// Store into KV cache (supports F32, Q8_0, and Q4_0 precision)
 		slot := pos % kv.MaxSeq
-		cacheOffset := slot * kvDim
-		copy(kv.Key[l][cacheOffset:cacheOffset+kvDim], a.K)
-		copy(kv.Value[l][cacheOffset:cacheOffset+kvDim], a.V)
+		if kv.Type == KVTypeF32 {
+			cacheOffset := slot * kvDim
+			copy(kv.Key[l][cacheOffset:cacheOffset+kvDim], a.K)
+			copy(kv.Value[l][cacheOffset:cacheOffset+kvDim], a.V)
+		} else {
+			kv.Write(l, slot, a.K, a.V)
+		}
 
 		// Multi-Head Attention with GQA support (parallelized across heads via GEMV worker pool)
 		for i := range a.AttnOut {
 			a.AttnOut[i] = 0
 		}
 
-		if e.GEMV != nil && cfg.NumHeads > 1 && activeContext >= 16 {
-			e.GEMV.ParallelFor(cfg.NumHeads, func(startH, endH int) {
-				localScores := make([]float32, activeContext)
-				for h := startH; h < endH; h++ {
+		if kv.Type == KVTypeF32 {
+			if e.GEMV != nil && cfg.NumHeads > 1 && activeContext >= 16 {
+				e.GEMV.ParallelFor(cfg.NumHeads, func(startH, endH int) {
+					localScores := make([]float32, activeContext)
+					for h := startH; h < endH; h++ {
+						qHead := a.Q[h*headDim : (h+1)*headDim]
+						kvHeadIdx := h / kvMul
+						for t := 0; t < activeContext; t++ {
+							kHead := kv.Key[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
+							localScores[t] = quant.DotVecF32(qHead, kHead) * attnScale
+						}
+						math.Softmax(localScores)
+						outHead := a.AttnOut[h*headDim : (h+1)*headDim]
+						for t := 0; t < activeContext; t++ {
+							vHead := kv.Value[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
+							weight := localScores[t]
+							for d := 0; d < headDim; d++ {
+								outHead[d] += weight * vHead[d]
+							}
+						}
+					}
+				})
+			} else {
+				for h := 0; h < cfg.NumHeads; h++ {
 					qHead := a.Q[h*headDim : (h+1)*headDim]
 					kvHeadIdx := h / kvMul
+					scores := a.AttnScores[:activeContext]
+
 					for t := 0; t < activeContext; t++ {
 						kHead := kv.Key[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
-						localScores[t] = quant.DotVecF32(qHead, kHead) * attnScale
+						scores[t] = quant.DotVecF32(qHead, kHead) * attnScale
 					}
-					math.Softmax(localScores)
+
+					math.Softmax(scores)
+
 					outHead := a.AttnOut[h*headDim : (h+1)*headDim]
 					for t := 0; t < activeContext; t++ {
 						vHead := kv.Value[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
-						weight := localScores[t]
+						weight := scores[t]
 						for d := 0; d < headDim; d++ {
 							outHead[d] += weight * vHead[d]
 						}
 					}
 				}
-			})
+			}
 		} else {
+			// Quantized KV-cache path (Q8_0 / Q4_0): dequantize each slot once across all heads
+			kSlots := make([][]float32, activeContext)
+			vSlots := make([][]float32, activeContext)
+			for t := 0; t < activeContext; t++ {
+				kSlots[t], vSlots[t] = kv.Get(l, t)
+			}
 			for h := 0; h < cfg.NumHeads; h++ {
 				qHead := a.Q[h*headDim : (h+1)*headDim]
 				kvHeadIdx := h / kvMul
 				scores := a.AttnScores[:activeContext]
-
 				for t := 0; t < activeContext; t++ {
-					kHead := kv.Key[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
+					kHead := kSlots[t][kvHeadIdx*headDim : (kvHeadIdx+1)*headDim]
 					scores[t] = quant.DotVecF32(qHead, kHead) * attnScale
 				}
-
 				math.Softmax(scores)
-
 				outHead := a.AttnOut[h*headDim : (h+1)*headDim]
 				for t := 0; t < activeContext; t++ {
-					vHead := kv.Value[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
+					vHead := vSlots[t][kvHeadIdx*headDim : (kvHeadIdx+1)*headDim]
 					weight := scores[t]
 					for d := 0; d < headDim; d++ {
 						outHead[d] += weight * vHead[d]
@@ -619,15 +650,27 @@ func (e *Engine) ForwardBatchAt(tokens []int, startPos int, kv *KVCache) []float
 			}
 
 			slot := pos % kv.MaxSeq
-			cacheOffset := slot * kvDim
-			copy(kv.Key[l][cacheOffset:cacheOffset+kvDim], batchK[kBase:kBase+kvDim])
-			copy(kv.Value[l][cacheOffset:cacheOffset+kvDim], batchV[vBase:vBase+kvDim])
+			if kv.Type == KVTypeF32 {
+				cacheOffset := slot * kvDim
+				copy(kv.Key[l][cacheOffset:cacheOffset+kvDim], batchK[kBase:kBase+kvDim])
+				copy(kv.Value[l][cacheOffset:cacheOffset+kvDim], batchV[vBase:vBase+kvDim])
+			} else {
+				kv.Write(l, slot, batchK[kBase:kBase+kvDim], batchV[vBase:vBase+kvDim])
+			}
 		}
 
 		// Multi-head Causal Attention (zero per-token scores allocation; reuses a single max-context buffer)
 		maxCtx := startPos + batchSize
 		if maxCtx > kv.MaxSeq {
 			maxCtx = kv.MaxSeq
+		}
+		var kSlots, vSlots [][]float32
+		if kv.Type != KVTypeF32 {
+			kSlots = make([][]float32, maxCtx)
+			vSlots = make([][]float32, maxCtx)
+			for t := 0; t < maxCtx; t++ {
+				kSlots[t], vSlots[t] = kv.Get(l, t)
+			}
 		}
 		scoresBuf := make([]float32, maxCtx)
 		for b := 0; b < batchSize; b++ {
@@ -644,9 +687,16 @@ func (e *Engine) ForwardBatchAt(tokens []int, startPos int, kv *KVCache) []float
 				qHead := batchQ[qBase+h*headDim : qBase+(h+1)*headDim]
 				kvHeadIdx := h / kvMul
 
-				for t := 0; t < activeContext; t++ {
-					kHead := kv.Key[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
-					scores[t] = quant.DotVecF32(qHead, kHead) * attnScale
+				if kv.Type == KVTypeF32 {
+					for t := 0; t < activeContext; t++ {
+						kHead := kv.Key[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
+						scores[t] = quant.DotVecF32(qHead, kHead) * attnScale
+					}
+				} else {
+					for t := 0; t < activeContext; t++ {
+						kHead := kSlots[t][kvHeadIdx*headDim : (kvHeadIdx+1)*headDim]
+						scores[t] = quant.DotVecF32(qHead, kHead) * attnScale
+					}
 				}
 				math.Softmax(scores)
 
@@ -654,11 +704,21 @@ func (e *Engine) ForwardBatchAt(tokens []int, startPos int, kv *KVCache) []float
 				for d := 0; d < headDim; d++ {
 					outHead[d] = 0
 				}
-				for t := 0; t < activeContext; t++ {
-					vHead := kv.Value[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
-					weight := scores[t]
-					for d := 0; d < headDim; d++ {
-						outHead[d] += weight * vHead[d]
+				if kv.Type == KVTypeF32 {
+					for t := 0; t < activeContext; t++ {
+						vHead := kv.Value[l][t*kvDim+kvHeadIdx*headDim : t*kvDim+(kvHeadIdx+1)*headDim]
+						weight := scores[t]
+						for d := 0; d < headDim; d++ {
+							outHead[d] += weight * vHead[d]
+						}
+					}
+				} else {
+					for t := 0; t < activeContext; t++ {
+						vHead := vSlots[t][kvHeadIdx*headDim : (kvHeadIdx+1)*headDim]
+						weight := scores[t]
+						for d := 0; d < headDim; d++ {
+							outHead[d] += weight * vHead[d]
+						}
 					}
 				}
 			}

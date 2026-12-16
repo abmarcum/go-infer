@@ -285,6 +285,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to load model: %v", err)
 	}
+	eng.SetKVType(kvType)
 	defer eng.Close()
 
 	log.Printf("Model initialized successfully:")

@@ -137,6 +137,41 @@ func ForwardQwen35(p *Qwen35TransformerParams) error {
 	return errUnsupported
 }
 
+type Qwen35BatchParams struct {
+	InitialX           []float32
+	TokenEmbdBuf       unsafe.Pointer
+	TokenIDs           []uint32
+	ComputeLogits      bool
+	OutLogits          []float32
+	PreallocatedLayers *PreallocatedQwen35Layers
+	OutputNormBuf      unsafe.Pointer
+	OutputWeightBuf    unsafe.Pointer
+	OutputWeightType   int
+	NumLayers          int
+	Dim                int
+	HiddenDim          int
+	SSMInner           int
+	SSMChannels        int
+	SSMStateSize       int
+	SSMGroups          int
+	SSMRank            int
+	KVDim              int
+	VocabSize          int
+	NumHeads           int
+	NumKVHeads         int
+	HeadDim            int
+	RopeDim            int
+	StartPos           int
+	MaxSeq             int
+	NormEps            float32
+	RopeTheta          float32
+	AttnScale          float32
+}
+
+func ForwardQwen35Batch(_ *Qwen35BatchParams) error {
+	return errUnsupported
+}
+
 func AllocQwen35Buffers(dim, hiddenDim, ssmInner, ssmChannels, ssmRank, ssmStateSize, kvDim, vocabSize, numLayers, maxSeq int) error {
 	return errUnsupported
 }

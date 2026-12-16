@@ -132,6 +132,39 @@ int metal_forward_qwen35(
     float attn_scale
 );
 
+// Single-call batched GPU-resident prefill across all Qwen 3.5 hybrid layers
+int metal_forward_qwen35_batch(
+    const float* initial_x,
+    metal_buffer_t token_embd_buf,
+    const uint32_t* token_ids,
+    uint32_t batch_size,
+    bool compute_logits,
+    float* out_logits,
+    const metal_qwen35_layer_weights_t* layers,
+    metal_buffer_t output_norm_buf,
+    metal_buffer_t output_weight_buf,
+    int output_weight_type,
+    uint32_t num_layers,
+    uint32_t dim,
+    uint32_t hidden_dim,
+    uint32_t ssm_inner,
+    uint32_t ssm_channels,
+    uint32_t ssm_state_size,
+    uint32_t ssm_groups,
+    uint32_t ssm_rank,
+    uint32_t kv_dim,
+    uint32_t vocab_size,
+    uint32_t num_heads,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    uint32_t rope_dim,
+    uint32_t start_pos,
+    uint32_t max_seq,
+    float norm_eps,
+    float rope_theta,
+    float attn_scale
+);
+
 // Single-call forward pass across all transformer layers with GPU-resident activations
 int metal_forward_transformer(
     const float* initial_x,

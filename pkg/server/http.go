@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -247,13 +248,25 @@ func (s *Server) Start() error {
 }
 
 func (s *Server) setCORS(w http.ResponseWriter) {
-	origin := s.CORSOrigin
+	origin := strings.TrimSpace(s.CORSOrigin)
 	if origin == "" {
-		origin = "*"
+		return
 	}
 	w.Header().Set("Access-Control-Allow-Origin", origin)
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+}
+
+func (s *Server) isAuthenticated(r *http.Request) bool {
+	if s.APIKey == "" {
+		return true
+	}
+	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(authHeader) < 7 || !strings.EqualFold(authHeader[:7], "Bearer ") {
+		return false
+	}
+	token := strings.TrimSpace(authHeader[7:])
+	return subtle.ConstantTimeCompare([]byte(token), []byte(s.APIKey)) == 1
 }
 
 func (s *Server) checkAuth(w http.ResponseWriter, r *http.Request) bool {
@@ -266,9 +279,7 @@ func (s *Server) checkAuth(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "Unauthorized: missing Authorization header", http.StatusUnauthorized)
 		return false
 	}
-	token := strings.TrimPrefix(authHeader, "Bearer ")
-	token = strings.TrimSpace(token)
-	if token != s.APIKey {
+	if !s.isAuthenticated(r) {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		http.Error(w, "Unauthorized: invalid API key", http.StatusUnauthorized)
 		return false
@@ -309,6 +320,9 @@ func (s *Server) handleWebUI(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if !s.checkAuth(w, r) {
+		return
+	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	reqs := atomic.LoadUint64(&s.RequestsTotal)
 	toks := atomic.LoadUint64(&s.TokensTotal)
@@ -632,6 +646,13 @@ func (s *Server) clusterPeers() []string {
 
 func (s *Server) handlePersonas(w http.ResponseWriter, r *http.Request) {
 	s.setCORS(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if !s.checkAuth(w, r) {
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	personas := s.Personas
 	if len(personas) == 0 {
@@ -653,6 +674,15 @@ func (s *Server) backendName() string {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	s.setCORS(w)
 	w.Header().Set("Content-Type", "application/json")
+
+	// When API key authentication is enabled, unauthenticated callers receive only minimal liveness status
+	// to avoid leaking cluster topology, filesystem paths, and active constitution rules.
+	if !s.isAuthenticated(r) {
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"status": "healthy",
+		})
+		return
+	}
 
 	peers := s.clusterPeers()
 	isStandalone := s.isStandalone()

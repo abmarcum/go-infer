@@ -304,13 +304,43 @@ func TestServerAuthentication(t *testing.T) {
 		t.Errorf("Expected 200 OK for valid Bearer token, got %d", rec3.Code)
 	}
 
-	// 4. Valid Raw Token (without Bearer prefix) -> 200 OK
+	// 4. Raw token without Bearer prefix -> 401 Unauthorized
 	req4 := httptest.NewRequest(http.MethodPost, "/v1/generate", bytes.NewReader(body))
 	req4.Header.Set("Authorization", "test-secret-key-12345")
 	rec4 := httptest.NewRecorder()
 	s.handleGuardrailsGenerate(rec4, req4)
-	if rec4.Code != http.StatusOK {
-		t.Errorf("Expected 200 OK for raw token, got %d", rec4.Code)
+	if rec4.Code != http.StatusUnauthorized {
+		t.Errorf("Expected 401 Unauthorized for token without Bearer prefix, got %d", rec4.Code)
+	}
+
+	// 5. Protected /metrics and /api/personas reject unauthenticated requests
+	recM := httptest.NewRecorder()
+	s.handleMetrics(recM, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if recM.Code != http.StatusUnauthorized {
+		t.Errorf("Expected 401 Unauthorized for unauthenticated /metrics, got %d", recM.Code)
+	}
+
+	recP := httptest.NewRecorder()
+	s.handlePersonas(recP, httptest.NewRequest(http.MethodGet, "/api/personas", nil))
+	if recP.Code != http.StatusUnauthorized {
+		t.Errorf("Expected 401 Unauthorized for unauthenticated /api/personas, got %d", recP.Code)
+	}
+
+	// 6. Unauthenticated /health returns minimal status without leaking topology/constitution
+	recH := httptest.NewRecorder()
+	s.handleHealth(recH, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if recH.Code != http.StatusOK {
+		t.Errorf("Expected 200 OK for unauthenticated /health, got %d", recH.Code)
+	}
+	var hResp map[string]interface{}
+	_ = json.NewDecoder(recH.Body).Decode(&hResp)
+	if _, hasCluster := hResp["cluster"]; hasCluster {
+		t.Errorf("Expected /health to redact cluster topology when unauthenticated")
+	}
+
+	// 7. Default CORSOrigin ("") does not emit wildcard Access-Control-Allow-Origin
+	if recH.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Errorf("Expected no Access-Control-Allow-Origin header when CORSOrigin is empty, got %q", recH.Header().Get("Access-Control-Allow-Origin"))
 	}
 }
 

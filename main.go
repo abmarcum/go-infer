@@ -62,7 +62,7 @@ func main() {
 	flag.StringVar(&modelPath, "model", "", "Path to GGUF model file or Ollama model blob")
 	flag.StringVar(&promptText, "prompt", "", "Prompt text to generate completion for")
 	flag.StringVar(&serveAddr, "serve", "", "Start HTTP OpenAI & Ollama compatible server on address (e.g. :8080)")
-	flag.StringVar(&corsOrigin, "cors-origin", "*", "Allowed CORS origin header for HTTP API")
+	flag.StringVar(&corsOrigin, "cors-origin", "", "Allowed CORS origin header for HTTP API (disabled by default)")
 	flag.StringVar(&apiKey, "api-key", "", "API key required for authenticating requests via Bearer token (or set GO_INFER_API_KEY)")
 	flag.StringVar(&guardrailsRulesPath, "guardrails-rules", "", "Path to custom guardrails rules text file (e.g. configs/guardrails.txt)")
 	flag.StringVar(&constitutionPath, "constitution", "", "Path to custom constitution file for guardrails (alias for --guardrails-rules)")

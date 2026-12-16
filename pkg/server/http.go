@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
@@ -1131,10 +1132,31 @@ func (s *Server) handleOpenAIChatCompletions(w http.ResponseWriter, r *http.Requ
 		}
 
 		reqID := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
+		created := time.Now().Unix()
 		inThinking := false
 		var sg *guardrails.StreamingGuardrail
 		if enforceGuardrails {
 			sg = guardrails.NewStreamingGuardrail()
+		}
+
+		var sseBuf bytes.Buffer
+		sseBuf.Grow(512)
+		sseEnc := json.NewEncoder(&sseBuf)
+		chunk := OpenAIStreamChunk{
+			ID:      reqID,
+			Object:  "chat.completion.chunk",
+			Created: created,
+			Model:   s.ModelName,
+			Choices: []OpenAIChoiceChunk{{Index: 0}},
+		}
+		writeSSE := func(delta OpenAIDelta) {
+			chunk.Choices[0].Delta = delta
+			sseBuf.Reset()
+			sseBuf.WriteString("data: ")
+			_ = sseEnc.Encode(chunk)
+			sseBuf.WriteByte('\n')
+			_, _ = w.Write(sseBuf.Bytes())
+			flusher.Flush()
 		}
 
 		stats, _ := s.Engine.Generate(prompt, maxTokens, params, func(token string) bool {
@@ -1144,24 +1166,7 @@ func (s *Server) handleOpenAIChatCompletions(w http.ResponseWriter, r *http.Requ
 			if sg != nil {
 				halt, safeText, _ := sg.Feed(token)
 				if halt {
-					haltDelta := OpenAIDelta{
-						Content: safeText,
-					}
-					haltChunk := OpenAIStreamChunk{
-						ID:      reqID,
-						Object:  "chat.completion.chunk",
-						Created: time.Now().Unix(),
-						Model:   s.ModelName,
-						Choices: []OpenAIChoiceChunk{
-							{
-								Index: 0,
-								Delta: haltDelta,
-							},
-						},
-					}
-					b, _ := json.Marshal(haltChunk)
-					fmt.Fprintf(w, "data: %s\n\n", b)
-					flusher.Flush()
+					writeSSE(OpenAIDelta{Content: safeText})
 					return false
 				}
 			}
@@ -1169,33 +1174,17 @@ func (s *Server) handleOpenAIChatCompletions(w http.ResponseWriter, r *http.Requ
 			delta := OpenAIDelta{}
 			if strings.Contains(token, "<think>") {
 				inThinking = true
-				clean := strings.ReplaceAll(token, "<think>", "")
-				delta.ReasoningContent = clean
+				delta.ReasoningContent = strings.ReplaceAll(token, "<think>", "")
 			} else if strings.Contains(token, "</think>") {
 				inThinking = false
-				clean := strings.ReplaceAll(token, "</think>", "")
-				delta.Content = clean
+				delta.Content = strings.ReplaceAll(token, "</think>", "")
 			} else if inThinking {
 				delta.ReasoningContent = token
 			} else {
 				delta.Content = token
 			}
 
-			chunk := OpenAIStreamChunk{
-				ID:      reqID,
-				Object:  "chat.completion.chunk",
-				Created: time.Now().Unix(),
-				Model:   s.ModelName,
-				Choices: []OpenAIChoiceChunk{
-					{
-						Index: 0,
-						Delta: delta,
-					},
-				},
-			}
-			b, _ := json.Marshal(chunk)
-			fmt.Fprintf(w, "data: %s\n\n", b)
-			flusher.Flush()
+			writeSSE(delta)
 			return true
 		})
 
@@ -1351,6 +1340,21 @@ func (s *Server) handleOllamaGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.Engine != nil {
+		var ndjsonBuf bytes.Buffer
+		ndjsonBuf.Grow(256)
+		ndjsonEnc := json.NewEncoder(&ndjsonBuf)
+		chunk := OllamaGenerateChunk{Model: s.ModelName, Done: false}
+		writeNDJSON := func(text string) {
+			chunk.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+			chunk.Response = text
+			ndjsonBuf.Reset()
+			_ = ndjsonEnc.Encode(chunk)
+			_, _ = w.Write(ndjsonBuf.Bytes())
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+
 		stats, _ := s.Engine.Generate(req.Prompt, 512, params, func(token string) bool {
 			if r.Context().Err() != nil {
 				return false
@@ -1358,31 +1362,11 @@ func (s *Server) handleOllamaGenerate(w http.ResponseWriter, r *http.Request) {
 			if sg != nil {
 				halt, safeText, _ := sg.Feed(token)
 				if halt {
-					chunk := OllamaGenerateChunk{
-						Model:     s.ModelName,
-						CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
-						Response:  safeText,
-						Done:      false,
-					}
-					b, _ := json.Marshal(chunk)
-					fmt.Fprintf(w, "%s\n", b)
-					if flusher != nil {
-						flusher.Flush()
-					}
+					writeNDJSON(safeText)
 					return false
 				}
 			}
-			chunk := OllamaGenerateChunk{
-				Model:     s.ModelName,
-				CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
-				Response:  token,
-				Done:      false,
-			}
-			b, _ := json.Marshal(chunk)
-			fmt.Fprintf(w, "%s\n", b)
-			if flusher != nil {
-				flusher.Flush()
-			}
+			writeNDJSON(token)
 			return true
 		})
 

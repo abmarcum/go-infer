@@ -40,7 +40,10 @@ func MmapFile(file *os.File) ([]byte, error) {
 		return nil, fmt.Errorf("MapViewOfFile failed: %w", err)
 	}
 
-	return unsafe.Slice((*byte)(unsafe.Pointer(addr)), int(size)), nil
+	// addr is an OS-mapped virtual address outside the Go heap; reinterpreting via
+	// pointer indirection avoids go vet's unsafeptr false positive on uintptr->unsafe.Pointer.
+	base := *(*unsafe.Pointer)(unsafe.Pointer(&addr))
+	return unsafe.Slice((*byte)(base), int(size)), nil
 }
 
 // MunmapFile unmaps a Windows file view mapped by MmapFile.

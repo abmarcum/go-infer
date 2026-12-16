@@ -1286,6 +1286,7 @@ kernel void gemm_fused_gate_up_swiglu_q4_k_batched(
 // --- Fused Transformer Math Kernels ---
 
 // Fused Residual Add (x += proj) + RMSNorm (out_norm = rmsnorm(x, weight, eps))
+// Supports any multiple-of-32 threadgroup size up to 256 threads (8 SIMD groups).
 kernel void kernel_residual_rmsnorm(
     device float* x                  [[buffer(0)]],
     device const float* proj         [[buffer(1)]],
@@ -1293,19 +1294,33 @@ kernel void kernel_residual_rmsnorm(
     device const float* weight       [[buffer(3)]],
     constant uint& dim               [[buffer(4)]],
     constant float& eps              [[buffer(5)]],
-    uint tid                         [[thread_index_in_threadgroup]]
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint tpg                         [[threads_per_threadgroup]]
 ) {
+    threadgroup float tg_sums[8];
     float sum_sq = 0.0f;
-    for (uint i = tid; i < dim; i += 32) {
+    for (uint i = tid; i < dim; i += tpg) {
         float v = x[i] + proj[i];
         x[i] = v;
         sum_sq += v * v;
     }
     sum_sq = simd_sum(sum_sq);
 
-    float scale = 1.0f / sqrt((sum_sq / float(dim)) + eps);
+    uint simd_id = tid >> 5;
+    uint lane_id = tid & 31;
+    uint n_simds = tpg >> 5;
+    if (lane_id == 0) {
+        tg_sums[simd_id] = sum_sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint i = tid; i < dim; i += 32) {
+    float total_sq = 0.0f;
+    for (uint s = 0; s < n_simds; s++) {
+        total_sq += tg_sums[s];
+    }
+    float scale = rsqrt((total_sq / float(dim)) + eps);
+
+    for (uint i = tid; i < dim; i += tpg) {
         out_norm[i] = x[i] * scale * weight[i];
     }
 }
@@ -1316,18 +1331,32 @@ kernel void kernel_rmsnorm(
     device const float* weight       [[buffer(2)]],
     constant uint& dim               [[buffer(3)]],
     constant float& eps              [[buffer(4)]],
-    uint tid                         [[thread_index_in_threadgroup]]
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint tpg                         [[threads_per_threadgroup]]
 ) {
+    threadgroup float tg_sums[8];
     float sum_sq = 0.0f;
-    for (uint i = tid; i < dim; i += 32) {
+    for (uint i = tid; i < dim; i += tpg) {
         float v = x[i];
         sum_sq += v * v;
     }
     sum_sq = simd_sum(sum_sq);
 
-    float scale = 1.0f / sqrt((sum_sq / float(dim)) + eps);
+    uint simd_id = tid >> 5;
+    uint lane_id = tid & 31;
+    uint n_simds = tpg >> 5;
+    if (lane_id == 0) {
+        tg_sums[simd_id] = sum_sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint i = tid; i < dim; i += 32) {
+    float total_sq = 0.0f;
+    for (uint s = 0; s < n_simds; s++) {
+        total_sq += tg_sums[s];
+    }
+    float scale = rsqrt((total_sq / float(dim)) + eps);
+
+    for (uint i = tid; i < dim; i += tpg) {
         out[i] = x[i] * scale * weight[i];
     }
 }
@@ -3997,48 +4026,54 @@ int metal_forward_transformer(
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         uint32_t total_rope_threads = (num_heads > num_kv_heads ? num_heads : num_kv_heads) * (head_dim / 2);
+        const uint32_t norm_threads = (dim >= 256) ? 128 : 32;
 
-        for (uint32_t l = 0; l < num_layers; l++) {
-            const metal_layer_weights_t* lw = &layers[l];
-            id<MTLBuffer> buf_attn_norm = (__bridge id<MTLBuffer>)lw->attn_norm;
-            id<MTLBuffer> buf_ffn_norm  = (__bridge id<MTLBuffer>)lw->ffn_norm;
-
-            // 1. RMSNorm on input x -> xb
+        // Initial RMSNorm for layer 0 (subsequent layers fuse AddResidual + Attn RMSNorm)
+        if (num_layers > 0) {
+            id<MTLBuffer> buf_attn_norm0 = (__bridge id<MTLBuffer>)layers[0].attn_norm;
             [enc setComputePipelineState:g_pipeline_rmsnorm];
             [enc setBuffer:g_buf_xb offset:0 atIndex:0];
             [enc setBuffer:g_buf_x offset:0 atIndex:1];
-            [enc setBuffer:buf_attn_norm offset:0 atIndex:2];
+            [enc setBuffer:buf_attn_norm0 offset:0 atIndex:2];
             [enc setBytes:(void*)&dim length:sizeof(uint32_t) atIndex:3];
             [enc setBytes:(void*)&norm_eps length:sizeof(float) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(norm_threads, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
 
-            // 2. Q, K, V Projections
+        for (uint32_t l = 0; l < num_layers; l++) {
+            const metal_layer_weights_t* lw = &layers[l];
+            id<MTLBuffer> buf_ffn_norm  = (__bridge id<MTLBuffer>)lw->ffn_norm;
+
+            // 2. Q, K, V Projections (concurrent on GPU)
             encode_gemv_buf(enc, get_pipeline(lw->wq_type), g_buf_q, g_buf_xb, (__bridge id<MTLBuffer>)lw->wq, dim, dim);
             encode_gemv_buf(enc, get_pipeline(lw->wk_type), g_buf_k, g_buf_xb, (__bridge id<MTLBuffer>)lw->wk, kv_dim, dim);
             encode_gemv_buf(enc, get_pipeline(lw->wv_type), g_buf_v, g_buf_xb, (__bridge id<MTLBuffer>)lw->wv, kv_dim, dim);
 
-            // Add Q, K, V biases if present (e.g. Qwen 2 / 2.5)
-            if (lw->bq) {
-                [enc setComputePipelineState:g_pipeline_residual];
-                [enc setBuffer:g_buf_q offset:0 atIndex:0];
-                [enc setBuffer:(__bridge id<MTLBuffer>)lw->bq offset:0 atIndex:1];
-                [enc setBytes:(void*)&dim length:sizeof(uint32_t) atIndex:2];
-                [enc dispatchThreadgroups:MTLSizeMake((dim + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            }
-            if (lw->bk) {
-                [enc setComputePipelineState:g_pipeline_residual];
-                [enc setBuffer:g_buf_k offset:0 atIndex:0];
-                [enc setBuffer:(__bridge id<MTLBuffer>)lw->bk offset:0 atIndex:1];
-                [enc setBytes:(void*)&kv_dim length:sizeof(uint32_t) atIndex:2];
-                [enc dispatchThreadgroups:MTLSizeMake((kv_dim + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            }
-            if (lw->bv) {
-                [enc setComputePipelineState:g_pipeline_residual];
-                [enc setBuffer:g_buf_v offset:0 atIndex:0];
-                [enc setBuffer:(__bridge id<MTLBuffer>)lw->bv offset:0 atIndex:1];
-                [enc setBytes:(void*)&kv_dim length:sizeof(uint32_t) atIndex:2];
-                [enc dispatchThreadgroups:MTLSizeMake((kv_dim + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            // Add Q, K, V biases if present (barrier required before bias add in concurrent encoder)
+            if (lw->bq || lw->bk || lw->bv) {
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                if (lw->bq) {
+                    [enc setComputePipelineState:g_pipeline_residual];
+                    [enc setBuffer:g_buf_q offset:0 atIndex:0];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)lw->bq offset:0 atIndex:1];
+                    [enc setBytes:(void*)&dim length:sizeof(uint32_t) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake((dim + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
+                if (lw->bk) {
+                    [enc setComputePipelineState:g_pipeline_residual];
+                    [enc setBuffer:g_buf_k offset:0 atIndex:0];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)lw->bk offset:0 atIndex:1];
+                    [enc setBytes:(void*)&kv_dim length:sizeof(uint32_t) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake((kv_dim + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
+                if (lw->bv) {
+                    [enc setComputePipelineState:g_pipeline_residual];
+                    [enc setBuffer:g_buf_v offset:0 atIndex:0];
+                    [enc setBuffer:(__bridge id<MTLBuffer>)lw->bv offset:0 atIndex:1];
+                    [enc setBytes:(void*)&kv_dim length:sizeof(uint32_t) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake((kv_dim + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
             }
 
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -4091,23 +4126,31 @@ int metal_forward_transformer(
 
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            // 7. AddResidual (x += attn_proj)
-            [enc setComputePipelineState:g_pipeline_residual];
-            [enc setBuffer:g_buf_x offset:0 atIndex:0];
-            [enc setBuffer:g_buf_attn_proj offset:0 atIndex:1];
-            [enc setBytes:(void*)&dim length:sizeof(uint32_t) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((dim + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-            // 8. FFN RMSNorm (x -> xb)
-            [enc setComputePipelineState:g_pipeline_rmsnorm];
-            [enc setBuffer:g_buf_xb offset:0 atIndex:0];
-            [enc setBuffer:g_buf_x offset:0 atIndex:1];
-            [enc setBuffer:buf_ffn_norm offset:0 atIndex:2];
-            [enc setBytes:(void*)&dim length:sizeof(uint32_t) atIndex:3];
-            [enc setBytes:(void*)&norm_eps length:sizeof(float) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            // 7+8. Fused AddResidual (x += attn_proj) + FFN RMSNorm (x -> xb)
+            if (g_pipeline_residual_rmsnorm) {
+                [enc setComputePipelineState:g_pipeline_residual_rmsnorm];
+                [enc setBuffer:g_buf_x offset:0 atIndex:0];
+                [enc setBuffer:g_buf_attn_proj offset:0 atIndex:1];
+                [enc setBuffer:g_buf_xb offset:0 atIndex:2];
+                [enc setBuffer:buf_ffn_norm offset:0 atIndex:3];
+                [enc setBytes:(void*)&dim length:sizeof(uint32_t) atIndex:4];
+                [enc setBytes:(void*)&norm_eps length:sizeof(float) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(norm_threads, 1, 1)];
+            } else {
+                [enc setComputePipelineState:g_pipeline_residual];
+                [enc setBuffer:g_buf_x offset:0 atIndex:0];
+                [enc setBuffer:g_buf_attn_proj offset:0 atIndex:1];
+                [enc setBytes:(void*)&dim length:sizeof(uint32_t) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((dim + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [enc setComputePipelineState:g_pipeline_rmsnorm];
+                [enc setBuffer:g_buf_xb offset:0 atIndex:0];
+                [enc setBuffer:g_buf_x offset:0 atIndex:1];
+                [enc setBuffer:buf_ffn_norm offset:0 atIndex:2];
+                [enc setBytes:(void*)&dim length:sizeof(uint32_t) atIndex:3];
+                [enc setBytes:(void*)&norm_eps length:sizeof(float) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(norm_threads, 1, 1)];
+            }
 
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -4133,6 +4176,7 @@ int metal_forward_transformer(
             } else {
                 encode_gemv_buf(enc, get_pipeline(lw->ffn_gate_type), g_buf_gate, g_buf_xb, (__bridge id<MTLBuffer>)lw->ffn_gate, hidden_dim, dim);
                 encode_gemv_buf(enc, get_pipeline(lw->ffn_up_type), g_buf_up, g_buf_xb, (__bridge id<MTLBuffer>)lw->ffn_up, hidden_dim, dim);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 [enc setComputePipelineState:g_pipeline_swiglu];
                 [enc setBuffer:g_buf_gate offset:0 atIndex:0];
                 [enc setBuffer:g_buf_up offset:0 atIndex:1];
@@ -4147,27 +4191,48 @@ int metal_forward_transformer(
 
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            // 12. AddResidual (x += ffn_down)
-            [enc setComputePipelineState:g_pipeline_residual];
-            [enc setBuffer:g_buf_x offset:0 atIndex:0];
-            [enc setBuffer:g_buf_down offset:0 atIndex:1];
-            [enc setBytes:(void*)&dim length:sizeof(uint32_t) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((dim + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            // 12. Fused AddResidual (x += ffn_down) + next layer's Attn RMSNorm (or Final Output RMSNorm)
+            id<MTLBuffer> next_norm_buf = (l + 1 < num_layers)
+                ? (__bridge id<MTLBuffer>)layers[l + 1].attn_norm
+                : (__bridge id<MTLBuffer>)output_norm_buf;
+            if (g_pipeline_residual_rmsnorm) {
+                [enc setComputePipelineState:g_pipeline_residual_rmsnorm];
+                [enc setBuffer:g_buf_x offset:0 atIndex:0];
+                [enc setBuffer:g_buf_down offset:0 atIndex:1];
+                [enc setBuffer:g_buf_xb offset:0 atIndex:2];
+                [enc setBuffer:next_norm_buf offset:0 atIndex:3];
+                [enc setBytes:(void*)&dim length:sizeof(uint32_t) atIndex:4];
+                [enc setBytes:(void*)&norm_eps length:sizeof(float) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(norm_threads, 1, 1)];
+            } else {
+                [enc setComputePipelineState:g_pipeline_residual];
+                [enc setBuffer:g_buf_x offset:0 atIndex:0];
+                [enc setBuffer:g_buf_down offset:0 atIndex:1];
+                [enc setBytes:(void*)&dim length:sizeof(uint32_t) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((dim + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [enc setComputePipelineState:g_pipeline_rmsnorm];
+                [enc setBuffer:g_buf_xb offset:0 atIndex:0];
+                [enc setBuffer:g_buf_x offset:0 atIndex:1];
+                [enc setBuffer:next_norm_buf offset:0 atIndex:2];
+                [enc setBytes:(void*)&dim length:sizeof(uint32_t) atIndex:3];
+                [enc setBytes:(void*)&norm_eps length:sizeof(float) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(norm_threads, 1, 1)];
+            }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
 
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        // Final RMSNorm on x -> xb
-        id<MTLBuffer> buf_out_norm = (__bridge id<MTLBuffer>)output_norm_buf;
-        [enc setComputePipelineState:g_pipeline_rmsnorm];
-        [enc setBuffer:g_buf_xb offset:0 atIndex:0];
-        [enc setBuffer:g_buf_x offset:0 atIndex:1];
-        [enc setBuffer:buf_out_norm offset:0 atIndex:2];
-        [enc setBytes:(void*)&dim length:sizeof(uint32_t) atIndex:3];
-        [enc setBytes:(void*)&norm_eps length:sizeof(float) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (num_layers == 0) {
+            id<MTLBuffer> buf_out_norm = (__bridge id<MTLBuffer>)output_norm_buf;
+            [enc setComputePipelineState:g_pipeline_rmsnorm];
+            [enc setBuffer:g_buf_xb offset:0 atIndex:0];
+            [enc setBuffer:g_buf_x offset:0 atIndex:1];
+            [enc setBuffer:buf_out_norm offset:0 atIndex:2];
+            [enc setBytes:(void*)&dim length:sizeof(uint32_t) atIndex:3];
+            [enc setBytes:(void*)&norm_eps length:sizeof(float) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(norm_threads, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
 
         // Final Output Logits Projection
         encode_gemv_buf(enc, get_pipeline(output_weight_type), g_buf_logits, g_buf_xb, (__bridge id<MTLBuffer>)output_weight_buf, vocab_size, dim);

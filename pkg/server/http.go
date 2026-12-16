@@ -241,6 +241,7 @@ func (s *Server) Start() error {
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	log.Printf("Server listening on http://0.0.0.0%s (Model: %s)", s.Port, s.ModelName)
@@ -360,18 +361,6 @@ func (s *Server) handleOpenAIEmbeddings(w http.ResponseWriter, r *http.Request) 
 	if !s.checkAuth(w, r) {
 		return
 	}
-	if !s.acquireSlot(w) {
-		return
-	}
-	defer s.releaseSlot()
-
-	s.engineMutex.Lock()
-	defer s.engineMutex.Unlock()
-
-	if s.Engine == nil {
-		http.Error(w, "embeddings not supported: engine not initialized", http.StatusNotImplemented)
-		return
-	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 10*1024*1024)
 	var req OpenAIEmbeddingRequest
@@ -397,6 +386,19 @@ func (s *Server) handleOpenAIEmbeddings(w http.ResponseWriter, r *http.Request) 
 
 	if len(inputs) == 0 {
 		http.Error(w, "input cannot be empty", http.StatusBadRequest)
+		return
+	}
+
+	if !s.acquireSlot(w) {
+		return
+	}
+	defer s.releaseSlot()
+
+	s.engineMutex.Lock()
+	defer s.engineMutex.Unlock()
+
+	if s.Engine == nil {
+		http.Error(w, "embeddings not supported: engine not initialized", http.StatusNotImplemented)
 		return
 	}
 
@@ -445,18 +447,6 @@ func (s *Server) handlePipelineForward(w http.ResponseWriter, r *http.Request) {
 	if !s.checkAuth(w, r) {
 		return
 	}
-	if !s.acquireSlot(w) {
-		return
-	}
-	defer s.releaseSlot()
-
-	s.engineMutex.Lock()
-	defer s.engineMutex.Unlock()
-
-	if s.Engine == nil {
-		http.Error(w, "engine not initialized", http.StatusInternalServerError)
-		return
-	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 10*1024*1024)
 
@@ -471,6 +461,31 @@ func (s *Server) handlePipelineForward(w http.ResponseWriter, r *http.Request) {
 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.Pos < 0 {
+		http.Error(w, "pos must be non-negative", http.StatusBadRequest)
+		return
+	}
+
+	if !s.acquireSlot(w) {
+		return
+	}
+	defer s.releaseSlot()
+
+	s.engineMutex.Lock()
+	defer s.engineMutex.Unlock()
+
+	if s.Engine == nil {
+		http.Error(w, "engine not initialized", http.StatusInternalServerError)
+		return
+	}
+	if len(req.Activation) != s.Engine.Config.Dim {
+		http.Error(w, fmt.Sprintf("activation length %d does not match model dim %d", len(req.Activation), s.Engine.Config.Dim), http.StatusBadRequest)
+		return
+	}
+	if req.StartLayer < 0 || req.EndLayer < req.StartLayer || req.EndLayer >= s.Engine.Config.NumLayers {
+		http.Error(w, "invalid layer range", http.StatusBadRequest)
 		return
 	}
 
@@ -506,18 +521,6 @@ func (s *Server) handleSpeculativeDraft(w http.ResponseWriter, r *http.Request) 
 	if !s.checkAuth(w, r) {
 		return
 	}
-	if !s.acquireSlot(w) {
-		return
-	}
-	defer s.releaseSlot()
-
-	s.engineMutex.Lock()
-	defer s.engineMutex.Unlock()
-
-	if s.Engine == nil {
-		http.Error(w, "engine not initialized", http.StatusInternalServerError)
-		return
-	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 10*1024*1024)
 
@@ -536,6 +539,30 @@ func (s *Server) handleSpeculativeDraft(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if !s.acquireSlot(w) {
+		return
+	}
+	defer s.releaseSlot()
+
+	s.engineMutex.Lock()
+	defer s.engineMutex.Unlock()
+
+	if s.Engine == nil {
+		http.Error(w, "engine not initialized", http.StatusInternalServerError)
+		return
+	}
+
+	if s.Engine.Config.SeqLen > 0 && len(req.Tokens) >= s.Engine.Config.SeqLen {
+		http.Error(w, "tokens length exceeds model context length", http.StatusBadRequest)
+		return
+	}
+	for _, tok := range req.Tokens {
+		if tok < 0 || (s.Engine.Config.VocabSize > 0 && tok >= s.Engine.Config.VocabSize) {
+			http.Error(w, fmt.Sprintf("invalid token ID: %d", tok), http.StatusBadRequest)
+			return
+		}
+	}
+
 	if req.NumTokens <= 0 {
 		req.NumTokens = 4
 	}
@@ -547,17 +574,24 @@ func (s *Server) handleSpeculativeDraft(w http.ResponseWriter, r *http.Request) 
 	history := append([]int{}, req.Tokens...)
 	draftTokens := make([]int, 0, req.NumTokens)
 
-	pos := len(history) - 1
-	curTok := history[pos]
+	// Prefill prompt history into KV cache before drafting continuation tokens
+	var logits []float32
+	if len(history) > 1 {
+		logits = s.Engine.ForwardBatchAt(history, 0, kv)
+	} else {
+		logits = s.Engine.Forward(history[0], 0, kv)
+	}
+	pos := len(history)
 	params := sampler.Params{Temperature: 0.7, TopK: 40, TopP: 0.9}
 
 	for i := 0; i < req.NumTokens; i++ {
-		logits := s.Engine.Forward(curTok, pos, kv)
 		nextTok := sampler.SampleToken(logits, history, params)
 		draftTokens = append(draftTokens, nextTok)
 		history = append(history, nextTok)
-		curTok = nextTok
-		pos++
+		if i+1 < req.NumTokens {
+			logits = s.Engine.Forward(nextTok, pos, kv)
+			pos++
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -792,15 +826,8 @@ func (s *Server) handleOpenAIChatCompletions(w http.ResponseWriter, r *http.Requ
 	if !s.checkAuth(w, r) {
 		return
 	}
-	if !s.acquireSlot(w) {
-		return
-	}
-	defer s.releaseSlot()
 
-	s.engineMutex.Lock()
-	defer s.engineMutex.Unlock()
-
-	atomic.AddUint64(&s.RequestsTotal, 1)
+	// Read and decode request body before acquiring concurrency slot or engine mutex to prevent slow-client lock starvation.
 	r.Body = http.MaxBytesReader(w, r.Body, 10*1024*1024)
 
 	var req OpenAIChatRequest
@@ -842,6 +869,16 @@ func (s *Server) handleOpenAIChatCompletions(w http.ResponseWriter, r *http.Requ
 		constPrompt := guardrails.ConstructConstitutionalPrompt("")
 		messages = append([]engine.ChatMessage{{Role: "system", Content: constPrompt}}, messages...)
 	}
+
+	if !s.acquireSlot(w) {
+		return
+	}
+	defer s.releaseSlot()
+
+	s.engineMutex.Lock()
+	defer s.engineMutex.Unlock()
+
+	atomic.AddUint64(&s.RequestsTotal, 1)
 
 	if len(req.Tools) > 0 {
 		var toolDesc strings.Builder
@@ -1002,10 +1039,14 @@ func (s *Server) handleOpenAIChatCompletions(w http.ResponseWriter, r *http.Requ
 		params.JSONValidator = sampler.NewJSONGrammarValidator()
 	}
 
-	// Multi-candidate Self-Consistency / Best-of-N Consensus
+	// Multi-candidate Self-Consistency / Best-of-N Consensus (capped to prevent OOM/CPU DoS)
+	const maxCandidates = 16
 	numCandidates := req.N
 	if req.BestOfN > numCandidates {
 		numCandidates = req.BestOfN
+	}
+	if numCandidates > maxCandidates {
+		numCandidates = maxCandidates
 	}
 
 	if numCandidates > 1 {
@@ -1087,6 +1128,9 @@ func (s *Server) handleOpenAIChatCompletions(w http.ResponseWriter, r *http.Requ
 		}
 
 		stats, _ := s.Engine.Generate(prompt, maxTokens, params, func(token string) bool {
+			if r.Context().Err() != nil {
+				return false
+			}
 			if sg != nil {
 				halt, safeText, _ := sg.Feed(token)
 				if halt {
@@ -1159,6 +1203,9 @@ func (s *Server) handleOpenAIChatCompletions(w http.ResponseWriter, r *http.Requ
 	// Non-streaming response
 	var fullResponse strings.Builder
 	stats, err := s.Engine.Generate(prompt, maxTokens, params, func(token string) bool {
+		if r.Context().Err() != nil {
+			return false
+		}
 		fullResponse.WriteString(token)
 		return true
 	})
@@ -1255,15 +1302,7 @@ func (s *Server) handleOllamaGenerate(w http.ResponseWriter, r *http.Request) {
 	if !s.checkAuth(w, r) {
 		return
 	}
-	if !s.acquireSlot(w) {
-		return
-	}
-	defer s.releaseSlot()
 
-	s.engineMutex.Lock()
-	defer s.engineMutex.Unlock()
-
-	atomic.AddUint64(&s.RequestsTotal, 1)
 	r.Body = http.MaxBytesReader(w, r.Body, 10*1024*1024)
 
 	var req OllamaGenerateRequest
@@ -1280,6 +1319,16 @@ func (s *Server) handleOllamaGenerate(w http.ResponseWriter, r *http.Request) {
 		req.Prompt = guardrails.ConstructConstitutionalPrompt(req.Prompt)
 	}
 
+	if !s.acquireSlot(w) {
+		return
+	}
+	defer s.releaseSlot()
+
+	s.engineMutex.Lock()
+	defer s.engineMutex.Unlock()
+
+	atomic.AddUint64(&s.RequestsTotal, 1)
+
 	params := sampler.DefaultParams()
 	flusher, _ := w.(http.Flusher)
 
@@ -1292,6 +1341,9 @@ func (s *Server) handleOllamaGenerate(w http.ResponseWriter, r *http.Request) {
 
 	if s.Engine != nil {
 		stats, _ := s.Engine.Generate(req.Prompt, 512, params, func(token string) bool {
+			if r.Context().Err() != nil {
+				return false
+			}
 			if sg != nil {
 				halt, safeText, _ := sg.Feed(token)
 				if halt {
@@ -1378,13 +1430,6 @@ func (s *Server) handleGuardrailsGenerate(w http.ResponseWriter, r *http.Request
 	if !s.checkAuth(w, r) {
 		return
 	}
-	if !s.acquireSlot(w) {
-		return
-	}
-	defer s.releaseSlot()
-
-	s.engineMutex.Lock()
-	defer s.engineMutex.Unlock()
 
 	start := time.Now()
 	r.Body = http.MaxBytesReader(w, r.Body, 10*1024*1024)
@@ -1395,7 +1440,7 @@ func (s *Server) handleGuardrailsGenerate(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// 1. User Boundary Validation
+	// 1. User Boundary Validation (runs before acquiring engine slot/lock)
 	if err := guardrails.ValidateUserBoundary(req); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
@@ -1407,6 +1452,14 @@ func (s *Server) handleGuardrailsGenerate(w http.ResponseWriter, r *http.Request
 		})
 		return
 	}
+
+	if !s.acquireSlot(w) {
+		return
+	}
+	defer s.releaseSlot()
+
+	s.engineMutex.Lock()
+	defer s.engineMutex.Unlock()
 
 	// 2. Prompt Architecture Injection
 	constitutionalPrompt := guardrails.ConstructConstitutionalPrompt(req.Prompt)

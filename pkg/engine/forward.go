@@ -665,6 +665,9 @@ func (e *Engine) ForwardLayerRange(x []float32, startLayer, endLayer int, pos in
 	a := e.Arena
 	w := e.Weights
 
+	if pos < 0 {
+		pos = 0
+	}
 	if startLayer < 0 {
 		startLayer = 0
 	}

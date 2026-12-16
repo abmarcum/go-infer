@@ -542,5 +542,43 @@ func TestServerGuardrailsCannotBeDisabledByClient(t *testing.T) {
 	}
 }
 
+func TestDistributedEndpointsInputValidation(t *testing.T) {
+	s := &Server{
+		Engine: &engine.Engine{
+			Config: engine.ModelConfig{
+				Dim:       16,
+				NumLayers: 4,
+				VocabSize: 100,
+				SeqLen:    64,
+			},
+		},
+		ModelName: "dist-test",
+	}
+
+	// Negative pos rejected on pipeline-forward
+	reqNeg := httptest.NewRequest(http.MethodPost, "/v1/dist/pipeline-forward", bytes.NewReader([]byte(`{"pos": -1, "start_layer": 0, "end_layer": 1, "activation": [0]}`)))
+	recNeg := httptest.NewRecorder()
+	s.handlePipelineForward(recNeg, reqNeg)
+	if recNeg.Code != http.StatusBadRequest {
+		t.Errorf("Expected 400 for negative pos, got %d", recNeg.Code)
+	}
+
+	// Mismatched activation dim rejected on pipeline-forward
+	reqDim := httptest.NewRequest(http.MethodPost, "/v1/dist/pipeline-forward", bytes.NewReader([]byte(`{"pos": 0, "start_layer": 0, "end_layer": 1, "activation": [1.0, 2.0]}`)))
+	recDim := httptest.NewRecorder()
+	s.handlePipelineForward(recDim, reqDim)
+	if recDim.Code != http.StatusBadRequest {
+		t.Errorf("Expected 400 for wrong activation length, got %d", recDim.Code)
+	}
+
+	// Out-of-range token ID rejected on speculative-draft
+	reqTok := httptest.NewRequest(http.MethodPost, "/v1/dist/speculative-draft", bytes.NewReader([]byte(`{"tokens": [1, 9999], "num_tokens": 2}`)))
+	recTok := httptest.NewRecorder()
+	s.handleSpeculativeDraft(recTok, reqTok)
+	if recTok.Code != http.StatusBadRequest {
+		t.Errorf("Expected 400 for out-of-range token ID, got %d", recTok.Code)
+	}
+}
+
 
 

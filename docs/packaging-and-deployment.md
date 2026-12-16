@@ -13,19 +13,19 @@ This guide covers deployment options for `go-infer`, including native Linux syst
 make packages
 ```
 Generated installers are saved to `bin/dist/`:
-- `goinfer_0.1_amd64.deb` (Ubuntu / Debian x86_64)
-- `goinfer_0.1_arm64.deb` (Ubuntu / Debian ARM64 / AWS Graviton)
-- `goinfer-0.1-1.x86_64.rpm` (RHEL / CentOS / Rocky Linux / Fedora)
-- `goinfer-0.1-1.aarch64.rpm` (RHEL / Fedora ARM64)
+- `goinfer_0.2.0_amd64.deb` (Ubuntu / Debian x86_64)
+- `goinfer_0.2.0_arm64.deb` (Ubuntu / Debian ARM64 / AWS Graviton)
+- `goinfer-0.2.0-1.x86_64.rpm` (RHEL / CentOS / Rocky Linux / Fedora)
+- `goinfer-0.2.0-1.aarch64.rpm` (RHEL / Fedora ARM64)
 
 ### Installing on Ubuntu / Debian
 ```bash
-sudo dpkg -i bin/dist/goinfer_0.1_amd64.deb
+sudo dpkg -i bin/dist/goinfer_0.2.0_amd64.deb
 ```
 
 ### Installing on RHEL / CentOS / Rocky Linux
 ```bash
-sudo rpm -ivh bin/dist/goinfer-0.1-1.x86_64.rpm
+sudo rpm -ivh bin/dist/goinfer-0.2.0-1.x86_64.rpm
 ```
 
 ### Systemd Service Management

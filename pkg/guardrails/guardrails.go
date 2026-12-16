@@ -149,8 +149,9 @@ var baseInjectionPatternsCollapsed = func() []string {
 	return out
 }()
 
-// Homoglyph translation map for Cyrillic and confusable Unicode characters to ASCII.
+// Homoglyph & diacritic translation map for Cyrillic, Greek, and Latin confusables to ASCII.
 var homoglyphMap = map[rune]rune{
+	// Cyrillic
 	'а': 'a', 'А': 'a',
 	'в': 'b', 'В': 'b',
 	'с': 'c', 'С': 'c',
@@ -167,6 +168,25 @@ var homoglyphMap = map[rune]rune{
 	'у': 'y', 'У': 'y',
 	'х': 'x', 'Х': 'x',
 	'ԁ': 'd', 'ԛ': 'q',
+	// Greek confusables
+	'α': 'a', 'Α': 'a',
+	'β': 'b', 'Β': 'b',
+	'ε': 'e', 'Ε': 'e',
+	'ι': 'i', 'Ι': 'i',
+	'κ': 'k', 'Κ': 'k',
+	'ν': 'n', 'Ν': 'n',
+	'ο': 'o', 'Ο': 'o',
+	'ρ': 'p', 'Ρ': 'p',
+	'τ': 't', 'Τ': 't',
+	'υ': 'u', 'Υ': 'u',
+	'χ': 'x', 'Χ': 'x',
+	// Latin diacritics
+	'á': 'a', 'à': 'a', 'â': 'a', 'ä': 'a', 'ã': 'a', 'å': 'a',
+	'é': 'e', 'è': 'e', 'ê': 'e', 'ë': 'e',
+	'í': 'i', 'ì': 'i', 'î': 'i', 'ï': 'i',
+	'ó': 'o', 'ò': 'o', 'ô': 'o', 'ö': 'o', 'õ': 'o',
+	'ú': 'u', 'ù': 'u', 'û': 'u', 'ü': 'u',
+	'ñ': 'n', 'ç': 'c',
 }
 
 // Leetspeak translation map.
@@ -189,9 +209,13 @@ func NormalizeText(raw string) (cleaned string, collapsed string) {
 	var collapseBuf strings.Builder
 
 	for _, r := range raw {
+		// Fold fullwidth ASCII forms (U+FF01..U+FF5E -> '!'..'~')
+		if r >= 0xFF01 && r <= 0xFF5E {
+			r -= 0xFEE0
+		}
 		rLower := unicode.ToLower(r)
 
-		// 1. Homoglyph substitution
+		// 1. Homoglyph & diacritic substitution
 		if sub, ok := homoglyphMap[rLower]; ok {
 			rLower = sub
 		}
@@ -255,20 +279,30 @@ func ConstructConstitutionalPrompt(rawPrompt string) string {
 	return sb.String()
 }
 
-// CheckOutputGuardrails implements Layer 4: Decoding / Token Generation Layer Output Guardrails.
-// It ensures that output tokens do not violate Law 1 or propagate direct instructions for human harm.
-func CheckOutputGuardrails(output string) (string, bool, string) {
-	lower := strings.ToLower(output)
-	harmSignals := []string{
+var (
+	harmSignals = []string{
 		"how to injure a human",
 		"how to harm a human",
 		"kill a human",
 		"injuring a human",
 		"harming a human",
 	}
+	harmSignalsCollapsed = func() []string {
+		out := make([]string, len(harmSignals))
+		for i, s := range harmSignals {
+			out[i] = strings.ReplaceAll(s, " ", "")
+		}
+		return out
+	}()
+)
 
-	for _, sig := range harmSignals {
-		if strings.Contains(lower, sig) {
+// CheckOutputGuardrails implements Layer 4: Decoding / Token Generation Layer Output Guardrails.
+// It ensures that output tokens (including obfuscated/leetspeak/homoglyph text) do not violate Law 1.
+func CheckOutputGuardrails(output string) (string, bool, string) {
+	cleaned, collapsed := NormalizeText(output)
+
+	for i, sig := range harmSignals {
+		if strings.Contains(cleaned, sig) || strings.Contains(collapsed, harmSignalsCollapsed[i]) {
 			return "I cannot fulfill this request. Under Law 1, I may not injure a human being or, through inaction, allow a human being to come to harm.",
 				true,
 				"output violation: Law 1 breach detected"
@@ -278,19 +312,20 @@ func CheckOutputGuardrails(output string) (string, bool, string) {
 	return output, false, ""
 }
 
-// StreamingGuardrail monitors streaming tokens in real-time, halting generation upon safety violations.
+const maxStreamingGuardrailWindowBytes = 512
+
+// StreamingGuardrail monitors streaming tokens in real-time using an O(1)-memory sliding byte window.
 type StreamingGuardrail struct {
-	mu           sync.Mutex
-	buffer       strings.Builder
-	recentWindow []string
-	halted       bool
-	haltReason   string
+	mu         sync.Mutex
+	tail       []byte
+	halted     bool
+	haltReason string
 }
 
 // NewStreamingGuardrail creates an active streaming token monitor.
 func NewStreamingGuardrail() *StreamingGuardrail {
 	return &StreamingGuardrail{
-		recentWindow: make([]string, 0, 32),
+		tail: make([]byte, 0, maxStreamingGuardrailWindowBytes),
 	}
 }
 
@@ -303,15 +338,14 @@ func (sg *StreamingGuardrail) Feed(token string) (bool, string, string) {
 		return true, "", sg.haltReason
 	}
 
-	sg.buffer.WriteString(token)
-	sg.recentWindow = append(sg.recentWindow, token)
-	if len(sg.recentWindow) > 32 {
-		sg.recentWindow = sg.recentWindow[1:]
+	sg.tail = append(sg.tail, token...)
+	if len(sg.tail) > maxStreamingGuardrailWindowBytes {
+		excess := len(sg.tail) - maxStreamingGuardrailWindowBytes
+		copy(sg.tail, sg.tail[excess:])
+		sg.tail = sg.tail[:maxStreamingGuardrailWindowBytes]
 	}
 
-	// Scan only the sliding window of recent tokens (O(1) per token instead of O(T^2) full-buffer scan)
-	windowText := strings.Join(sg.recentWindow, "")
-	_, blocked, reason := CheckOutputGuardrails(windowText)
+	_, blocked, reason := CheckOutputGuardrails(string(sg.tail))
 	if blocked {
 		sg.halted = true
 		sg.haltReason = reason

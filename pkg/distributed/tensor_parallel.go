@@ -1,7 +1,6 @@
 package distributed
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -15,6 +14,8 @@ type TPCoordinator struct {
 	WorldSize  int
 	Peers      []string // URLs of all peer nodes (including self)
 	HTTPClient *http.Client
+	APIKey     string
+	RequireTLS bool
 	mu         sync.Mutex
 	stepSeq    uint64
 }
@@ -25,7 +26,7 @@ func NewTPCoordinator(rank int, peers []string) *TPCoordinator {
 		Rank:       rank,
 		WorldSize:  len(peers),
 		Peers:      peers,
-		HTTPClient: &http.Client{Timeout: 5 * time.Second},
+		HTTPClient: newClusterHTTPClient(5 * time.Second),
 	}
 }
 
@@ -72,7 +73,16 @@ func (c *TPCoordinator) AllReduce(localVec []float32) ([]float32, error) {
 				return
 			}
 
-			resp, err := c.HTTPClient.Post(url+"/v1/dist/tp-reduce", "application/json", bytes.NewReader(data))
+			httpReq, err := newClusterJSONRequest(url, "/v1/dist/tp-reduce", data, c.APIKey, c.RequireTLS)
+			if err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("peer %s request error: %w", url, err)
+				}
+				errMu.Unlock()
+				return
+			}
+			resp, err := c.HTTPClient.Do(httpReq)
 			if err != nil {
 				errMu.Lock()
 				if firstErr == nil {

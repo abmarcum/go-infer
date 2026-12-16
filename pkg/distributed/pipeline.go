@@ -1,7 +1,6 @@
 package distributed
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"go-inference/pkg/engine"
@@ -22,6 +21,8 @@ type PipelineStage struct {
 	Engine     *engine.Engine
 	Config     PipelineStageConfig
 	HTTPClient *http.Client
+	APIKey     string
+	RequireTLS bool
 }
 
 // NewPipelineStage creates a pipeline parallel stage worker.
@@ -29,7 +30,7 @@ func NewPipelineStage(eng *engine.Engine, cfg PipelineStageConfig) *PipelineStag
 	return &PipelineStage{
 		Engine:     eng,
 		Config:     cfg,
-		HTTPClient: &http.Client{Timeout: 10 * time.Second},
+		HTTPClient: newClusterHTTPClient(10 * time.Second),
 	}
 }
 
@@ -70,7 +71,11 @@ func (s *PipelineStage) ProcessStage(req *PipelineStageRequest, kv *engine.KVCac
 		return nil, fmt.Errorf("marshal pipeline request: %w", err)
 	}
 
-	resp, err := s.HTTPClient.Post(s.Config.NextURL+"/v1/dist/pipeline-forward", "application/json", bytes.NewReader(data))
+	httpReq, err := newClusterJSONRequest(s.Config.NextURL, "/v1/dist/pipeline-forward", data, s.APIKey, s.RequireTLS)
+	if err != nil {
+		return nil, fmt.Errorf("build pipeline request (%s): %w", s.Config.NextURL, err)
+	}
+	resp, err := s.HTTPClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("forward to next pipeline stage (%s): %w", s.Config.NextURL, err)
 	}

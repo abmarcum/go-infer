@@ -1,7 +1,6 @@
 package distributed
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"go-inference/pkg/engine"
@@ -16,6 +15,8 @@ type SpeculativeCoordinator struct {
 	DraftURL     string
 	NumDraft     int
 	HTTPClient   *http.Client
+	APIKey       string
+	RequireTLS   bool
 }
 
 // NewSpeculativeCoordinator creates a new speculative decoding coordinator.
@@ -27,7 +28,7 @@ func NewSpeculativeCoordinator(targetEngine *engine.Engine, draftURL string, num
 		TargetEngine: targetEngine,
 		DraftURL:     draftURL,
 		NumDraft:     numDraft,
-		HTTPClient:   &http.Client{Timeout: 10 * time.Second},
+		HTTPClient:   newClusterHTTPClient(10 * time.Second),
 	}
 }
 
@@ -42,7 +43,11 @@ func (c *SpeculativeCoordinator) QueryDraftServer(history []int) ([]int, error) 
 		return nil, fmt.Errorf("marshal draft request: %w", err)
 	}
 
-	resp, err := c.HTTPClient.Post(c.DraftURL+"/v1/dist/speculative-draft", "application/json", bytes.NewReader(data))
+	httpReq, err := newClusterJSONRequest(c.DraftURL, "/v1/dist/speculative-draft", data, c.APIKey, c.RequireTLS)
+	if err != nil {
+		return nil, fmt.Errorf("build draft request: %w", err)
+	}
+	resp, err := c.HTTPClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("query draft server: %w", err)
 	}

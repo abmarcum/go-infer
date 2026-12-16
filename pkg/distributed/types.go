@@ -1,5 +1,16 @@
 package distributed
 
+import (
+	"bytes"
+	"crypto/tls"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
 // DistMode defines the multi-server coordination strategy.
 type DistMode string
 
@@ -48,4 +59,42 @@ type TPReduceRequest struct {
 // TPReduceResponse returns the globally summed vector across all peer ranks.
 type TPReduceResponse struct {
 	SumVector []float32 `json:"sum_vector"`
+}
+
+func newClusterHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+			},
+			MaxIdleConnsPerHost: 16,
+		},
+	}
+}
+
+func newClusterJSONRequest(baseURL, endpoint string, body []byte, apiKey string, requireTLS bool) (*http.Request, error) {
+	parsed, err := url.Parse(strings.TrimRight(baseURL, "/") + endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("invalid peer URL %q: %w", baseURL, err)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return nil, fmt.Errorf("unsupported peer URL scheme %q (expected http or https)", parsed.Scheme)
+	}
+	if requireTLS && parsed.Scheme != "https" {
+		return nil, fmt.Errorf("TLS required for distributed peer %q", baseURL)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, parsed.String(), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if apiKey == "" {
+		apiKey = os.Getenv("GO_INFER_API_KEY")
+	}
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	return req, nil
 }

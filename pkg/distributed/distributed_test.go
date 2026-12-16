@@ -107,3 +107,27 @@ func TestDistributedTensorParallelAllReduce(t *testing.T) {
 		}
 	}
 }
+
+func TestDistributedAuthAndTLSPropagation(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(SpeculativeDraftResponse{DraftTokens: []int{7}})
+	}))
+	defer srv.Close()
+
+	coord := NewSpeculativeCoordinator(nil, srv.URL, 1)
+	coord.APIKey = "cluster-secret"
+	if _, err := coord.QueryDraftServer([]int{1}); err != nil {
+		t.Fatalf("QueryDraftServer failed: %v", err)
+	}
+	if gotAuth != "Bearer cluster-secret" {
+		t.Errorf("Expected Authorization 'Bearer cluster-secret', got %q", gotAuth)
+	}
+
+	coord.RequireTLS = true
+	if _, err := coord.QueryDraftServer([]int{1}); err == nil {
+		t.Errorf("Expected error when RequireTLS=true against plain HTTP peer")
+	}
+}

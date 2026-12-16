@@ -15,6 +15,7 @@ type Weights struct {
 	RawWeights map[string][]byte
 	GPUBufs    map[string]unsafe.Pointer
 	Meta       map[string]gguf.TensorInfo
+	tokenEmbd  ResolvedTensor
 }
 
 // NewWeights initializes weights from a GGUF reader.
@@ -64,16 +65,19 @@ func NewWeights(reader *gguf.Reader) (*Weights, error) {
 				f32Map[name] = quant.DequantizeF32(raw, info.NumElements())
 			}
 		} else if info.Type == gguf.GGMLTypeF32 {
-			f32Map[name] = quant.DequantizeF32(raw, info.NumElements())
+			// Zero-copy view over aligned mmap F32 weights avoids doubling RAM footprint
+			f32Map[name] = quant.ViewF32(raw, info.NumElements())
 		}
 	}
 
-	return &Weights{
+	weights := &Weights{
 		F32Weights: f32Map,
 		RawWeights: rawMap,
 		GPUBufs:    gpuMap,
 		Meta:       metaMap,
-	}, nil
+	}
+	weights.tokenEmbd = weights.ResolveTensor("token_embd.weight")
+	return weights, nil
 }
 
 // ResolvedTensor holds pre-resolved tensor metadata and raw/GPU pointers to avoid per-token map lookups.
@@ -217,32 +221,37 @@ func (w *Weights) Get1DBias(name string) []float32 {
 	return nil
 }
 
-// ExtractEmbedding copies the embedding vector for a token into out.
+// ExtractEmbedding copies the embedding vector for a token directly into out with zero heap allocations.
 func (w *Weights) ExtractEmbedding(token int, out []float32, dim int) {
-	tensorName, ok := w.ResolveTensorName("token_embd.weight")
-	if !ok {
+	if token < 0 || dim <= 0 || len(out) < dim {
 		return
 	}
-	info, ok := w.Meta[tensorName]
-	if !ok {
-		return
+	te := w.tokenEmbd
+	if !te.Valid {
+		te = w.ResolveTensor("token_embd.weight")
+		if !te.Valid {
+			return
+		}
+		w.tokenEmbd = te
 	}
-	raw := w.RawWeights[tensorName]
+	raw := te.Raw
 
-	switch info.Type {
+	switch te.Type {
 	case gguf.GGMLTypeF32:
-		f32s := w.F32Weights[tensorName]
+		f32s := te.F32
 		if f32s == nil {
-			f32s = quant.DequantizeF32(raw, info.NumElements())
-			w.F32Weights[tensorName] = f32s
+			info := w.Meta[te.Name]
+			f32s = quant.ViewF32(raw, info.NumElements())
+			w.F32Weights[te.Name] = f32s
+			w.tokenEmbd.F32 = f32s
 		}
 		start := token * dim
-		if start+dim <= len(f32s) {
-			copy(out, f32s[start:start+dim])
+		if start >= 0 && start+dim <= len(f32s) {
+			copy(out[:dim], f32s[start:start+dim])
 		}
 	case gguf.GGMLTypeF16:
 		byteOffset := token * dim * 2
-		if byteOffset+dim*2 <= len(raw) {
+		if byteOffset >= 0 && byteOffset+dim*2 <= len(raw) {
 			for i := 0; i < dim; i++ {
 				h := uint16(raw[byteOffset+i*2]) | (uint16(raw[byteOffset+i*2+1]) << 8)
 				out[i] = quant.FP16ToFP32(h)
@@ -250,7 +259,7 @@ func (w *Weights) ExtractEmbedding(token int, out []float32, dim int) {
 		}
 	case gguf.GGMLTypeBF16:
 		byteOffset := token * dim * 2
-		if byteOffset+dim*2 <= len(raw) {
+		if byteOffset >= 0 && byteOffset+dim*2 <= len(raw) {
 			for i := 0; i < dim; i++ {
 				h := uint16(raw[byteOffset+i*2]) | (uint16(raw[byteOffset+i*2+1]) << 8)
 				out[i] = quant.BF16ToFP32(h)
@@ -259,65 +268,56 @@ func (w *Weights) ExtractEmbedding(token int, out []float32, dim int) {
 	case gguf.GGMLTypeQ4_0:
 		bytesPerToken := (dim / 32) * 18
 		byteOffset := token * bytesPerToken
-		if byteOffset+bytesPerToken <= len(raw) {
-			deq := quant.DequantizeQ4_0(raw[byteOffset:byteOffset+bytesPerToken], dim)
-			copy(out, deq)
+		if byteOffset >= 0 && byteOffset+bytesPerToken <= len(raw) {
+			quant.DequantizeQ4_0Into(out, raw[byteOffset:byteOffset+bytesPerToken], dim)
 		}
 	case gguf.GGMLTypeQ4_1:
 		bytesPerToken := (dim / 32) * 20
 		byteOffset := token * bytesPerToken
-		if byteOffset+bytesPerToken <= len(raw) {
-			deq := quant.DequantizeQ4_1(raw[byteOffset:byteOffset+bytesPerToken], dim)
-			copy(out, deq)
+		if byteOffset >= 0 && byteOffset+bytesPerToken <= len(raw) {
+			quant.DequantizeQ4_1Into(out, raw[byteOffset:byteOffset+bytesPerToken], dim)
 		}
 	case gguf.GGMLTypeQ5_0:
 		bytesPerToken := (dim / 32) * 22
 		byteOffset := token * bytesPerToken
-		if byteOffset+bytesPerToken <= len(raw) {
-			deq := quant.DequantizeQ5_0(raw[byteOffset:byteOffset+bytesPerToken], dim)
-			copy(out, deq)
+		if byteOffset >= 0 && byteOffset+bytesPerToken <= len(raw) {
+			quant.DequantizeQ5_0Into(out, raw[byteOffset:byteOffset+bytesPerToken], dim)
 		}
 	case gguf.GGMLTypeQ5_1:
 		bytesPerToken := (dim / 32) * 24
 		byteOffset := token * bytesPerToken
-		if byteOffset+bytesPerToken <= len(raw) {
-			deq := quant.DequantizeQ5_1(raw[byteOffset:byteOffset+bytesPerToken], dim)
-			copy(out, deq)
+		if byteOffset >= 0 && byteOffset+bytesPerToken <= len(raw) {
+			quant.DequantizeQ5_1Into(out, raw[byteOffset:byteOffset+bytesPerToken], dim)
 		}
 	case gguf.GGMLTypeQ8_0:
 		bytesPerToken := (dim / 32) * 34
 		byteOffset := token * bytesPerToken
-		if byteOffset+bytesPerToken <= len(raw) {
-			deq := quant.DequantizeQ8_0(raw[byteOffset:byteOffset+bytesPerToken], dim)
-			copy(out, deq)
+		if byteOffset >= 0 && byteOffset+bytesPerToken <= len(raw) {
+			quant.DequantizeQ8_0Into(out, raw[byteOffset:byteOffset+bytesPerToken], dim)
 		}
 	case gguf.GGMLTypeQ4_K:
 		bytesPerToken := (dim / 256) * 144
 		byteOffset := token * bytesPerToken
-		if byteOffset+bytesPerToken <= len(raw) {
-			deq := quant.DequantizeQ4_K(raw[byteOffset:byteOffset+bytesPerToken], dim)
-			copy(out, deq)
+		if byteOffset >= 0 && byteOffset+bytesPerToken <= len(raw) {
+			quant.DequantizeQ4_KInto(out, raw[byteOffset:byteOffset+bytesPerToken], dim)
 		}
 	case gguf.GGMLTypeQ6_K:
 		bytesPerToken := (dim / 256) * 210
 		byteOffset := token * bytesPerToken
-		if byteOffset+bytesPerToken <= len(raw) {
-			deq := quant.DequantizeQ6_K(raw[byteOffset:byteOffset+bytesPerToken], dim)
-			copy(out, deq)
+		if byteOffset >= 0 && byteOffset+bytesPerToken <= len(raw) {
+			quant.DequantizeQ6_KInto(out, raw[byteOffset:byteOffset+bytesPerToken], dim)
 		}
 	case gguf.GGMLTypeQ2_K:
 		bytesPerToken := (dim / 256) * 84
 		byteOffset := token * bytesPerToken
-		if byteOffset+bytesPerToken <= len(raw) {
-			deq := quant.DequantizeQ2_K(raw[byteOffset:byteOffset+bytesPerToken], dim)
-			copy(out, deq)
+		if byteOffset >= 0 && byteOffset+bytesPerToken <= len(raw) {
+			quant.DequantizeQ2_KInto(out, raw[byteOffset:byteOffset+bytesPerToken], dim)
 		}
 	case gguf.GGMLTypeQ3_K:
 		bytesPerToken := (dim / 256) * 110
 		byteOffset := token * bytesPerToken
-		if byteOffset+bytesPerToken <= len(raw) {
-			deq := quant.DequantizeQ3_K(raw[byteOffset:byteOffset+bytesPerToken], dim)
-			copy(out, deq)
+		if byteOffset >= 0 && byteOffset+bytesPerToken <= len(raw) {
+			quant.DequantizeQ3_KInto(out, raw[byteOffset:byteOffset+bytesPerToken], dim)
 		}
 	}
 }

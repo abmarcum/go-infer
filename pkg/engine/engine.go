@@ -367,6 +367,10 @@ func (e *Engine) Close() error {
 		e.PreallocatedQwen35Layers.Free()
 		e.PreallocatedQwen35Layers = nil
 	}
+	if e.GEMV != nil {
+		e.GEMV.Close()
+		e.GEMV = nil
+	}
 	if e.Weights != nil {
 		e.Weights.Close()
 	}

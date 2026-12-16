@@ -62,6 +62,7 @@ func TestSwiGLU(t *testing.T) {
 
 func TestGEMVMatMulF32(t *testing.T) {
 	engine := NewGEMVEngine(4)
+	defer engine.Close()
 	rows := 4
 	cols := 4
 	x := []float32{1, 2, 3, 4}

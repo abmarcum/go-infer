@@ -5,8 +5,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DEFAULT_VER="$(cat "${ROOT_DIR}/VERSION" 2>/dev/null || echo "1.0.0")"
 VERSION="${1:-${VERSION:-$DEFAULT_VER}}"
-# Strip leading 'v' if provided like v1.0.0
+# Strip leading 'v' if provided like v1.0.0 and strictly validate semver
 VERSION="${VERSION#v}"
+if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+    echo "Error: invalid version '${VERSION}' (expected semver e.g. 1.0.0)" >&2
+    exit 1
+fi
 DIST_DIR="${ROOT_DIR}/bin/dist"
 
 mkdir -p "${DIST_DIR}"
@@ -26,7 +30,7 @@ for ARCH_PAIR in "${ARCHITECTURES[@]}"; do
     
     echo ">>> Building Linux binary for ${DEB_ARCH}..."
     BIN_PATH="${DIST_DIR}/goinfer-linux-${DEB_ARCH}"
-    CGO_ENABLED=0 GOOS=linux GOARCH="${DEB_ARCH}" go build -ldflags="-s -w" -o "${BIN_PATH}" "${ROOT_DIR}"
+    CGO_ENABLED=0 GOOS=linux GOARCH="${DEB_ARCH}" go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" -o "${BIN_PATH}" "${ROOT_DIR}"
     
     # -------------------------------------------------------------
     # 1. Build Debian (.deb) Package

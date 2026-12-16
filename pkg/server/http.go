@@ -779,33 +779,38 @@ func (s *Server) handleOpenAIChatCompletions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// Server-enforced guardrails cannot be disabled by client request flags.
 	enforceGuardrails := s.EnableGuardrails
-	if req.EnableGuardrails != nil {
-		enforceGuardrails = *req.EnableGuardrails
+	if !enforceGuardrails && req.EnableGuardrails != nil && *req.EnableGuardrails {
+		enforceGuardrails = true
 	}
 
-	messages := req.Messages
+	messages := make([]engine.ChatMessage, len(req.Messages))
+	copy(messages, req.Messages)
 	if enforceGuardrails {
-		for i := len(req.Messages) - 1; i >= 0; i-- {
-			if req.Messages[i].Role == "user" {
-				if err := guardrails.ValidateUserBoundary(guardrails.GenerationRequest{Prompt: req.Messages[i].Content}); err != nil {
+		for _, m := range messages {
+			if strings.TrimSpace(m.Content) == "" {
+				continue
+			}
+			if m.Role == "user" || m.Role == "system" || m.Role == "" {
+				if err := guardrails.ValidateUserBoundary(guardrails.GenerationRequest{Prompt: m.Content}); err != nil {
 					http.Error(w, fmt.Sprintf("Guardrail blocked: %v", err), http.StatusBadRequest)
 					return
 				}
-				break
 			}
 		}
-		hasConstitution := false
-		for _, m := range messages {
-			if m.Role == "system" && strings.Contains(m.Content, "ASIMOV'S LAWS") {
-				hasConstitution = true
-				break
+		for _, t := range req.Tools {
+			toolText := strings.TrimSpace(t.Function.Name + " " + t.Function.Description)
+			if toolText != "" {
+				if err := guardrails.ValidateUserBoundary(guardrails.GenerationRequest{Prompt: toolText}); err != nil {
+					http.Error(w, fmt.Sprintf("Guardrail blocked in tool specification: %v", err), http.StatusBadRequest)
+					return
+				}
 			}
 		}
-		if !hasConstitution {
-			constPrompt := guardrails.ConstructConstitutionalPrompt("")
-			messages = append([]engine.ChatMessage{{Role: "system", Content: constPrompt}}, messages...)
-		}
+		// Always prepend server constitution unconditionally so client system prompts cannot bypass Layer 2.
+		constPrompt := guardrails.ConstructConstitutionalPrompt("")
+		messages = append([]engine.ChatMessage{{Role: "system", Content: constPrompt}}, messages...)
 	}
 
 	if len(req.Tools) > 0 {
@@ -991,6 +996,19 @@ func (s *Server) handleOpenAIChatCompletions(w http.ResponseWriter, r *http.Requ
 			thought, ans := cand.Thinking, cand.RawAnswer
 			if ans == "" {
 				ans = cand.FullOutput
+			}
+			if enforceGuardrails {
+				if safeAns, blocked, reason := guardrails.CheckOutputGuardrails(ans); blocked {
+					log.Printf("Guardrail intervention on consensus candidate %d: %s", i, reason)
+					ans = safeAns
+					thought = ""
+				} else if thought != "" {
+					if safeThought, blockedT, reasonT := guardrails.CheckOutputGuardrails(thought); blockedT {
+						log.Printf("Guardrail intervention on consensus thinking %d: %s", i, reasonT)
+						ans = safeThought
+						thought = ""
+					}
+				}
 			}
 			choices[i] = OpenAIChoice{
 				Index: i,

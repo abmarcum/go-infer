@@ -858,6 +858,32 @@ func (e *Engine) populateStopTokens(params *sampler.Params) {
 	}
 }
 
+var chatControlTokenReplacer = strings.NewReplacer(
+	"<|im_start|>", "",
+	"<|im_end|>", "",
+	"<|start_header_id|>", "",
+	"<|end_header_id|>", "",
+	"<|eot_id|>", "",
+	"<|endoftext|>", "",
+	"<｜User｜>", "",
+	"<｜Assistant｜>", "",
+	"<｜end▁of▁sentence｜>", "",
+	"<｜begin▁of▁sentence｜>", "",
+)
+
+func sanitizeChatRole(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "system", "user", "assistant":
+		return strings.ToLower(strings.TrimSpace(role))
+	default:
+		return "user"
+	}
+}
+
+func sanitizeChatContent(content string) string {
+	return strings.TrimSpace(chatControlTokenReplacer.Replace(content))
+}
+
 // FormatChat formats messages according to standard LLaMA 3, DeepSeek, or ChatML prompt templates.
 func (e *Engine) FormatChat(messages []ChatMessage) string {
 	var sb strings.Builder
@@ -865,10 +891,12 @@ func (e *Engine) FormatChat(messages []ChatMessage) string {
 	// 1. Check DeepSeek R1 / V3
 	if _, hasDeepSeek := e.Tokenizer.TokenToID["<｜User｜>"]; hasDeepSeek {
 		for _, m := range messages {
-			if m.Role == "user" {
-				sb.WriteString(fmt.Sprintf("<｜User｜>%s\n", strings.TrimSpace(m.Content)))
-			} else if m.Role == "assistant" {
-				sb.WriteString(fmt.Sprintf("<｜Assistant｜>%s<｜end▁of▁sentence｜>\n", strings.TrimSpace(m.Content)))
+			role := sanitizeChatRole(m.Role)
+			content := sanitizeChatContent(m.Content)
+			if role == "user" || role == "system" {
+				sb.WriteString(fmt.Sprintf("<｜User｜>%s\n", content))
+			} else if role == "assistant" {
+				sb.WriteString(fmt.Sprintf("<｜Assistant｜>%s<｜end▁of▁sentence｜>\n", content))
 			}
 		}
 		sb.WriteString("<｜Assistant｜>\n<think>\n")
@@ -882,13 +910,17 @@ func (e *Engine) FormatChat(messages []ChatMessage) string {
 
 	if isLlama3 {
 		for _, m := range messages {
-			sb.WriteString(fmt.Sprintf("<|start_header_id|>%s<|end_header_id|>\n\n%s<|eot_id|>", m.Role, strings.TrimSpace(m.Content)))
+			role := sanitizeChatRole(m.Role)
+			content := sanitizeChatContent(m.Content)
+			sb.WriteString(fmt.Sprintf("<|start_header_id|>%s<|end_header_id|>\n\n%s<|eot_id|>", role, content))
 		}
 		sb.WriteString("<|start_header_id|>assistant<|end_header_id|>\n\n")
 	} else {
 		// 3. ChatML fallback (Qwen, Yi, etc.)
 		for _, m := range messages {
-			sb.WriteString(fmt.Sprintf("<|im_start|>%s\n%s<|im_end|>\n", m.Role, strings.TrimSpace(m.Content)))
+			role := sanitizeChatRole(m.Role)
+			content := sanitizeChatContent(m.Content)
+			sb.WriteString(fmt.Sprintf("<|im_start|>%s\n%s<|im_end|>\n", role, content))
 		}
 		sb.WriteString("<|im_start|>assistant\n")
 	}

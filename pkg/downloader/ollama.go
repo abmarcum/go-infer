@@ -28,20 +28,30 @@ func isPathWithin(base, target string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+type ollamaLayer struct {
+	MediaType string `json:"mediaType"`
+	Digest    string `json:"digest"`
+	Size      int64  `json:"size"`
+	Name      string `json:"name,omitempty"`
+}
+
 type ollamaManifest struct {
-	Layers []struct {
-		MediaType string `json:"mediaType"`
-		Digest    string `json:"digest"`
-		Size      int64  `json:"size"`
-	} `json:"layers"`
+	Format string        `json:"format"`
+	Runner string        `json:"runner"`
+	Layers []ollamaLayer `json:"layers"`
 }
 
 // ResolveModelPath returns the file path if it exists, or resolves an Ollama model tag (e.g. "qwen3.6:27b")
-// into its underlying GGUF blob path in ~/.ollama/models/blobs/.
+// into its underlying GGUF blob path (or safetensors manifest path) in ~/.ollama/models/.
 func ResolveModelPath(modelPathOrTag string) (string, error) {
-	// 1. Direct file path check
-	if info, err := os.Stat(modelPathOrTag); err == nil && !info.IsDir() {
-		return modelPathOrTag, nil
+	// 1. Direct file or safetensors directory path check
+	if info, err := os.Stat(modelPathOrTag); err == nil {
+		if !info.IsDir() {
+			return modelPathOrTag, nil
+		}
+		if _, err := os.Stat(filepath.Join(modelPathOrTag, "config.json")); err == nil {
+			return modelPathOrTag, nil
+		}
 	}
 
 	// 2. Check candidate Ollama model roots
@@ -95,18 +105,29 @@ func ResolveModelPath(modelPathOrTag string) (string, error) {
 				continue
 			}
 
-			// Find model weight layer
+			// Find model weight layer (GGUF) or detect sharded safetensors manifest
 			var modelDigest string
 			var maxSize int64
+			hasTensorLayers := false
+			hasGGUFModel := false
 			for _, l := range mf.Layers {
 				if l.MediaType == "application/vnd.ollama.image.model" {
 					modelDigest = l.Digest
+					hasGGUFModel = true
 					break
+				}
+				if l.MediaType == "application/vnd.ollama.image.tensor" {
+					hasTensorLayers = true
 				}
 				if l.Size > maxSize {
 					maxSize = l.Size
 					modelDigest = l.Digest
 				}
+			}
+
+			// Sharded safetensors (e.g. Ollama MLX runner models like qwen4:latest) are loaded via the manifest itself.
+			if !hasGGUFModel && (mf.Format == "safetensors" || hasTensorLayers) {
+				return mp, nil
 			}
 
 			if modelDigest != "" && ollamaDigestRe.MatchString(modelDigest) {

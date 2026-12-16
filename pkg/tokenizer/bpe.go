@@ -61,9 +61,10 @@ type Tokenizer struct {
 	BosTokenID    int
 	EosTokenID    int
 	EotTokenID    int
-	SpecialTokens map[string]int
-	ByteFallback  bool
-	IsByteBPE     bool
+	SpecialTokens       map[string]int
+	ByteFallback        bool
+	IsByteBPE           bool
+	UseQwenPreTokenizer bool
 
 	// Precomputed O(1) lookup structures for fast BPE encoding
 	pairMerges  map[mergePair]mergeEntry
@@ -187,8 +188,14 @@ func (t *Tokenizer) Encode(text string, addBos bool) []int {
 			continue
 		}
 
-		segTokens := t.encodeSegment(seg.text)
-		tokens = append(tokens, segTokens...)
+		if t.UseQwenPreTokenizer {
+			for _, piece := range qwenPreTokenize(seg.text) {
+				tokens = append(tokens, t.encodeSegment(piece)...)
+			}
+		} else {
+			segTokens := t.encodeSegment(seg.text)
+			tokens = append(tokens, segTokens...)
+		}
 	}
 
 	return tokens

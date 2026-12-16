@@ -17,10 +17,18 @@ StandardOutput=journal
 StandardError=journal
 
 # Security Sandboxing
-ProtectSystem=full
+ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 NoNewPrivileges=true
+ReadOnlyPaths=/var/lib/goinfer/models
+ReadWritePaths=/var/log/goinfer
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictRealtime=true
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target

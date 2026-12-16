@@ -9,10 +9,10 @@ services:
     container_name: goinfer
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
-      # Mount your local GGUF models directory
-      - ./models:/models
+      # Mount your local GGUF models directory read-only
+      - ./models:/models:ro
     command: ["--serve", ":8080", "/models/model.gguf"]
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]

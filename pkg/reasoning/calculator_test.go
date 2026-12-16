@@ -102,4 +102,23 @@ func TestCalculatorSecurityLimits(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected error on extreme power overflow")
 	}
+
+	// 3. Deep unary recursion chain exceeds MaxRecursionDepth
+	unaryChain := ""
+	for i := 0; i < MaxRecursionDepth+10; i++ {
+		unaryChain += "-"
+	}
+	unaryChain += "1"
+	if _, _, err = EvaluateMath(unaryChain); err == nil {
+		t.Fatalf("expected recursion depth error on deeply chained unary operators")
+	}
+
+	// 4. Deep right-associative power chain exceeds MaxRecursionDepth
+	powChain := "1"
+	for i := 0; i < MaxRecursionDepth+10; i++ {
+		powChain += "^1"
+	}
+	if _, _, err = EvaluateMath(powChain); err == nil {
+		t.Fatalf("expected recursion depth error on deeply chained power operators")
+	}
 }

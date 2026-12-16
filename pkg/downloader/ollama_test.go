@@ -70,3 +70,9 @@ func TestResolveModelPathOllamaManifest(t *testing.T) {
 		t.Errorf("got %q, want %q", resolved, blobPath)
 	}
 }
+
+func TestResolveModelPathRejectsTraversal(t *testing.T) {
+	if _, err := ResolveModelPath("../../etc/passwd:latest"); err == nil {
+		t.Errorf("Expected error for path traversal in Ollama model tag")
+	}
+}

@@ -1,14 +1,23 @@
 package downloader
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
+)
+
+var (
+	hfSegmentRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	sha256HexRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 )
 
 // HFModelInfo contains Hugging Face Model API metadata.
@@ -37,12 +46,15 @@ func DownloadHuggingFaceGGUF(target string, destDir string, onProgress ProgressF
 
 	// Security: Sanitize filename to prevent directory traversal
 	filename = filepath.Base(filename)
-	if filename == "." || filename == "/" || filename == "" {
+	if filename == "." || filename == "/" || filename == "" || strings.Contains(filename, "..") {
 		return "", fmt.Errorf("invalid filename resolved: %s", filename)
 	}
 
-	downloadURL := fmt.Sprintf("https://huggingface.co/%s/resolve/main/%s?download=true", repo, filename)
+	downloadURL := fmt.Sprintf("https://huggingface.co/%s/resolve/main/%s?download=true", repo, url.PathEscape(filename))
 	destPath := filepath.Join(destDir, filename)
+	if !isPathWithin(destDir, destPath) {
+		return "", fmt.Errorf("resolved destination path escapes target directory")
+	}
 
 	// Check if already completely downloaded
 	if fi, err := os.Stat(destPath); err == nil && fi.Size() > 1024*1024 {
@@ -66,13 +78,31 @@ func DownloadHuggingFaceGGUF(target string, destDir string, onProgress ProgressF
 		return "", fmt.Errorf("hugging face returned HTTP %s for URL: %s", resp.Status, downloadURL)
 	}
 
+	// Extract expected LFS SHA-256 digest when provided by Hugging Face headers
+	expectedSHA256 := ""
+	for _, hdr := range []string{resp.Header.Get("X-Linked-Etag"), resp.Header.Get("Etag")} {
+		cleaned := strings.Trim(strings.TrimPrefix(strings.TrimSpace(hdr), "W/"), "\"")
+		if sha256HexRe.MatchString(cleaned) {
+			expectedSHA256 = strings.ToLower(cleaned)
+			break
+		}
+	}
+
 	totalSize := resp.ContentLength
-	out, err := os.Create(destPath + ".part")
+	partPath := destPath + ".part"
+	out, err := os.Create(partPath)
 	if err != nil {
 		return "", fmt.Errorf("create part file: %w", err)
 	}
-	defer out.Close()
+	finalized := false
+	defer func() {
+		out.Close()
+		if !finalized {
+			_ = os.Remove(partPath)
+		}
+	}()
 
+	hasher := sha256.New()
 	buf := make([]byte, 1024*1024) // 1MB buffer
 	var downloaded int64
 	startTime := time.Now()
@@ -88,6 +118,7 @@ func DownloadHuggingFaceGGUF(target string, destDir string, onProgress ProgressF
 			if nr != nw {
 				return "", io.ErrShortWrite
 			}
+			_, _ = hasher.Write(buf[0:nr])
 			downloaded += int64(nw)
 
 			if onProgress != nil && time.Since(lastReport) > 200*time.Millisecond {
@@ -112,10 +143,20 @@ func DownloadHuggingFaceGGUF(target string, destDir string, onProgress ProgressF
 		}
 	}
 
-	out.Close()
-	if err := os.Rename(destPath+".part", destPath); err != nil {
+	if expectedSHA256 != "" {
+		actualSHA256 := hex.EncodeToString(hasher.Sum(nil))
+		if actualSHA256 != expectedSHA256 {
+			return "", fmt.Errorf("integrity check failed: sha256 mismatch (got %s, want %s)", actualSHA256, expectedSHA256)
+		}
+	}
+
+	if err := out.Close(); err != nil {
+		return "", fmt.Errorf("close part file: %w", err)
+	}
+	if err := os.Rename(partPath, destPath); err != nil {
 		return "", fmt.Errorf("finalize downloaded file: %w", err)
 	}
+	finalized = true
 
 	return destPath, nil
 }
@@ -128,6 +169,9 @@ func resolveHFRepoAndFile(target string) (repo string, filename string, err erro
 	parts := strings.Split(target, "/")
 	if len(parts) < 2 {
 		return "", "", fmt.Errorf("invalid Hugging Face repository format (expected 'owner/repo' or 'owner/repo/model.gguf')")
+	}
+	if !hfSegmentRe.MatchString(parts[0]) || !hfSegmentRe.MatchString(parts[1]) || strings.Contains(parts[0], "..") || strings.Contains(parts[1], "..") {
+		return "", "", fmt.Errorf("invalid Hugging Face repository identifier: %q", target)
 	}
 
 	repo = parts[0] + "/" + parts[1]

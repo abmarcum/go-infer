@@ -5,8 +5,28 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
+
+var (
+	ollamaNameRe   = regexp.MustCompile(`^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`)
+	ollamaTagRe    = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	ollamaDigestRe = regexp.MustCompile(`^sha256:[0-9a-fA-F]{8,64}$`)
+)
+
+func isPathWithin(base, target string) bool {
+	absBase, err1 := filepath.Abs(base)
+	absTarget, err2 := filepath.Abs(target)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
 
 type ollamaManifest struct {
 	Layers []struct {
@@ -45,6 +65,10 @@ func ResolveModelPath(modelPathOrTag string) (string, error) {
 		tag = "latest"
 	}
 
+	if strings.Contains(name, "..") || !ollamaNameRe.MatchString(name) || strings.Contains(tag, "..") || !ollamaTagRe.MatchString(tag) {
+		return modelPathOrTag, fmt.Errorf("invalid Ollama model tag format: %q", modelPathOrTag)
+	}
+
 	for _, root := range candidateRoots {
 		if _, err := os.Stat(root); err != nil {
 			continue
@@ -58,6 +82,9 @@ func ResolveModelPath(modelPathOrTag string) (string, error) {
 		}
 
 		for _, mp := range manifestPaths {
+			if !isPathWithin(filepath.Join(root, "manifests"), mp) {
+				continue
+			}
 			data, err := os.ReadFile(mp)
 			if err != nil {
 				continue
@@ -82,9 +109,12 @@ func ResolveModelPath(modelPathOrTag string) (string, error) {
 				}
 			}
 
-			if modelDigest != "" {
-				blobFileName := strings.Replace(modelDigest, ":", "-", 1)
+			if modelDigest != "" && ollamaDigestRe.MatchString(modelDigest) {
+				blobFileName := filepath.Base(strings.Replace(modelDigest, ":", "-", 1))
 				blobPath := filepath.Join(root, "blobs", blobFileName)
+				if !isPathWithin(filepath.Join(root, "blobs"), blobPath) {
+					continue
+				}
 				if bInfo, err := os.Stat(blobPath); err == nil && !bInfo.IsDir() {
 					return blobPath, nil
 				}

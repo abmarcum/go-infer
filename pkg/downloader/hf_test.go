@@ -28,4 +28,12 @@ func TestResolveHFRepoAndFile(t *testing.T) {
 	if file != "llama-3.2-1b-instruct.Q4_K_M.gguf" {
 		t.Errorf("Expected file 'llama-3.2-1b-instruct.Q4_K_M.gguf', got %s", file)
 	}
+
+	// 3. Reject path traversal or query injection in repo identifier
+	if _, _, err := resolveHFRepoAndFile("../evil/model.gguf"); err == nil {
+		t.Errorf("Expected error for path traversal in HF repo")
+	}
+	if _, _, err := resolveHFRepoAndFile("owner/repo?foo=bar/model.gguf"); err == nil {
+		t.Errorf("Expected error for query injection in HF repo")
+	}
 }

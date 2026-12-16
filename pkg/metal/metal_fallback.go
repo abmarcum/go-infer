@@ -143,6 +143,8 @@ func AllocQwen35Buffers(dim, hiddenDim, ssmInner, ssmChannels, ssmRank, ssmState
 
 func ResetSSMState() {}
 
+func ResetKVCache() {}
+
 type LayerParams struct {
 	X, XNorm, Q, K, V, AttnOut, AttnProj, FFNGate, FFNUp, FFNDown []float32
 	AttnNorm, FFNNorm                                             []float32

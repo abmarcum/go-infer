@@ -37,8 +37,9 @@ int metal_alloc_qwen35_buffers(
     uint32_t max_seq
 );
 
-// Resets recurrent SSM state in GPU memory
+// Resets recurrent SSM state and KV cache in GPU memory
 void metal_reset_ssm_state(void);
+void metal_reset_kv_cache(void);
 
 // Pre-wrapped GPU Buffer Management
 typedef void* metal_buffer_t;

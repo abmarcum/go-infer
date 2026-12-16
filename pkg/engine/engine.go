@@ -38,6 +38,7 @@ type Engine struct {
 	TokenEmbdTyp             int
 	KVType                   KVCacheType
 	PrefixCache              *PrefixCache
+	gpuKVTokens              []int // Exact token sequence currently resident in Metal global KV buffers
 	mu                       sync.Mutex
 }
 
@@ -497,11 +498,26 @@ func (e *Engine) GenerateWithTools(prompt string, maxTokens int, params sampler.
 	e.populateStopTokens(&params)
 
 	// 1. Check Prefix / Prompt KV-Cache for instant reuse
+	// Security: When Metal GPU is active, global GPU KV buffers only hold e.gpuKVTokens.
+	// Never skip GPU prefill for prefixes not actually resident in GPU KV memory (prevents cross-request leakage).
 	var kv *KVCache
 	pos := 0
 	startPrefill := time.Now()
+	isMetal := metal.IsAvailable()
 
-	if e.PrefixCache != nil && e.Config.Architecture != "qwen35" {
+	if isMetal {
+		gpuMatch := commonPrefixLen(e.gpuKVTokens, tokens)
+		if gpuMatch >= len(tokens) && len(tokens) > 0 {
+			gpuMatch = len(tokens) - 1
+		}
+		if gpuMatch > 0 && e.Config.Architecture != "qwen35" {
+			pos = gpuMatch
+		} else {
+			metal.ResetKVCache()
+			e.gpuKVTokens = nil
+		}
+		kv = e.NewKVCache()
+	} else if e.PrefixCache != nil && e.Config.Architecture != "qwen35" {
 		matchedLen, cachedKV := e.PrefixCache.FindLongestPrefix(tokens)
 		if matchedLen > 0 && cachedKV != nil {
 			kv = cachedKV
@@ -535,8 +551,13 @@ func (e *Engine) GenerateWithTools(prompt string, maxTokens int, params sampler.
 	}
 	prefillDur := time.Since(startPrefill)
 
-	// Cache the full prompt KV-cache state for future queries
-	if e.PrefixCache != nil && e.Config.Architecture != "qwen35" {
+	// Record resident GPU prefix (prefill only; generated tokens below will advance past len(tokens))
+	if isMetal {
+		e.gpuKVTokens = append(e.gpuKVTokens[:0], tokens...)
+	}
+
+	// Cache the full prompt KV-cache state for future CPU queries
+	if !isMetal && e.PrefixCache != nil && e.Config.Architecture != "qwen35" {
 		e.PrefixCache.Store(tokens, kv)
 	}
 
@@ -746,8 +767,21 @@ func (e *Engine) GenerateConsensusWithStream(prompt string, numSamples int, maxT
 	startPrefill := time.Now()
 	var baseKV *KVCache
 	pos := 0
+	isMetal := metal.IsAvailable()
 
-	if e.PrefixCache != nil && e.Config.Architecture != "qwen35" {
+	if isMetal {
+		gpuMatch := commonPrefixLen(e.gpuKVTokens, tokens)
+		if gpuMatch >= len(tokens) && len(tokens) > 0 {
+			gpuMatch = len(tokens) - 1
+		}
+		if gpuMatch > 0 && e.Config.Architecture != "qwen35" {
+			pos = gpuMatch
+		} else {
+			metal.ResetKVCache()
+			e.gpuKVTokens = nil
+		}
+		baseKV = e.NewKVCache()
+	} else if e.PrefixCache != nil && e.Config.Architecture != "qwen35" {
 		matchedLen, cachedKV := e.PrefixCache.FindLongestPrefix(tokens)
 		if matchedLen > 0 && cachedKV != nil {
 			baseKV = cachedKV
@@ -784,7 +818,11 @@ func (e *Engine) GenerateConsensusWithStream(prompt string, numSamples int, maxT
 	savedBaseLogits := make([]float32, len(baseLogits))
 	copy(savedBaseLogits, baseLogits)
 
-	if e.PrefixCache != nil && e.Config.Architecture != "qwen35" {
+	if isMetal {
+		// Invalidate GPU KV prefix after multi-branch consensus overwrites positions >= len(tokens)
+		e.gpuKVTokens = append(e.gpuKVTokens[:0], tokens...)
+	}
+	if !isMetal && e.PrefixCache != nil && e.Config.Architecture != "qwen35" {
 		e.PrefixCache.Store(tokens, baseKV)
 	}
 
@@ -861,6 +899,18 @@ func (e *Engine) GenerateConsensusWithStream(prompt string, numSamples int, maxT
 	}
 
 	return consensus, stats, nil
+}
+
+func commonPrefixLen(a, b []int) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
 }
 
 func (e *Engine) isStopToken(tok int) bool {

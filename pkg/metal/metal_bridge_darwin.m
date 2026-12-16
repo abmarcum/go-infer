@@ -3214,6 +3214,15 @@ void metal_reset_ssm_state(void) {
     }
 }
 
+void metal_reset_kv_cache(void) {
+    if (g_k_cache) {
+        memset(g_k_cache.contents, 0, g_k_cache.length);
+    }
+    if (g_v_cache) {
+        memset(g_v_cache.contents, 0, g_v_cache.length);
+    }
+}
+
 int metal_kv_write(const float* k, const float* v, uint32_t layer, uint32_t slot, uint32_t max_seq, uint32_t kv_dim) {
     if (!metal_is_available() || !g_pipeline_kv_write || !g_k_cache || !g_v_cache) return -1;
 

@@ -458,6 +458,13 @@ func ResetSSMState() {
 	}
 }
 
+// ResetKVCache zeroes the GPU-resident K and V cache buffers to prevent cross-request leakage.
+func ResetKVCache() {
+	if IsAvailable() {
+		C.metal_reset_kv_cache()
+	}
+}
+
 type LayerParams struct {
 	X, XNorm, Q, K, V, AttnOut, AttnProj, FFNGate, FFNUp, FFNDown []float32
 	AttnNorm, FFNNorm                                             []float32

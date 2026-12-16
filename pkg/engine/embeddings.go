@@ -26,6 +26,10 @@ func (e *Engine) Embed(prompt string) ([]float32, int, error) {
 	dim := e.Config.Dim
 	accum := make([]float32, dim)
 	isMetal := metal.IsAvailable()
+	if isMetal {
+		metal.ResetKVCache()
+		e.gpuKVTokens = nil
+	}
 
 	// Forward through layers and accumulate activations
 	for pos, tok := range tokens {

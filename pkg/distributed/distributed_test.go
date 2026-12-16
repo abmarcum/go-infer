@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -308,8 +309,12 @@ func TestDistributedStreamTransportTCPAndUnix(t *testing.T) {
 	}
 
 	// 2. Persistent Unix Domain Socket stream test for TP AllReduce & Health Check
-	// Use a short /tmp path so macOS's 104-byte sun_path limit is never exceeded.
-	sockDir, err := os.MkdirTemp("/tmp", "gi-uds-")
+	// Use /tmp on Unix (keeps path well below macOS's 104-byte sun_path limit) and os.TempDir() on Windows.
+	tempBase := ""
+	if runtime.GOOS != "windows" {
+		tempBase = "/tmp"
+	}
+	sockDir, err := os.MkdirTemp(tempBase, "gi-uds-")
 	if err != nil {
 		t.Fatalf("mkdir temp for unix socket: %v", err)
 	}

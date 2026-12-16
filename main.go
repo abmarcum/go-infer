@@ -280,7 +280,7 @@ func main() {
 	log.Printf("  • Vocabulary:   %d tokens (BOS=%d, EOS=%d, EOT=%d)", eng.Config.VocabSize, eng.Config.BosID, eng.Config.EosID, eng.Config.EotID)
 	log.Printf("  • Context:      %d tokens max context", eng.Config.SeqLen)
 	log.Printf("  • Threads:      %d CPU workers", numThreads)
-	if metal.IsAvailable() {
+	if metal.IsAvailable() || metal.IsQwen4Available() {
 		log.Printf("  • GPU Backend:  Apple Metal (Accelerated)")
 	} else {
 		log.Printf("  • GPU Backend:  Disabled (CPU Software)")

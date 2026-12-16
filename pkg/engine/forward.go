@@ -11,6 +11,9 @@ import (
 
 // Forward runs a complete autoregressive transformer forward pass for a single token at position pos.
 func (e *Engine) Forward(token int, pos int, kv *KVCache) []float32 {
+	if e.Qwen4 != nil {
+		return e.Qwen4.Forward(token, pos)
+	}
 	cfg := e.Config
 	headDim := cfg.HeadDim()
 	kvDim := cfg.KVDim()
@@ -392,6 +395,9 @@ func (e *Engine) Forward(token int, pos int, kv *KVCache) []float32 {
 // ForwardSample executes a full forward pass and performs GPU-resident argmax sampling.
 // It eliminates CPU logit transfer and scanning overhead (saving ~50ms per token).
 func (e *Engine) ForwardSample(token int, pos int, kv *KVCache) int {
+	if e.Qwen4 != nil {
+		return e.Qwen4.ForwardSample(token, pos)
+	}
 	cfg := e.Config
 	headDim := cfg.HeadDim()
 	kvDim := cfg.KVDim()
@@ -513,15 +519,184 @@ func (e *Engine) ForwardBatchAt(tokens []int, startPos int, kv *KVCache) []float
 		return e.Forward(tokens[0], startPos, kv)
 	}
 
+	if e.Qwen4 != nil {
+		return e.Qwen4.ForwardBatch(tokens, startPos)
+	}
+
 	cfg := e.Config
 
 	if cfg.Architecture == "qwen35" {
 		if metal.IsAvailable() && e.PreallocatedQwen35Layers != nil && e.OutNormBuf != nil && e.OutWeightBuf != nil {
-			var logits []float32
-			for i, tok := range tokens {
-				logits = e.Forward(tok, startPos+i, kv)
+			ssmChannels := cfg.SSMInnerSize + 2*cfg.SSMGroupCount*cfg.SSMStateSize
+			headDim := cfg.HeadDim()
+			kvDim := cfg.KVDim()
+			attnScale := float32(1.0 / math_sqrt(float64(headDim)))
+			useGPUEmbed := e.TokenEmbdBuf != nil && e.TokenEmbdTyp == int(gguf.GGMLTypeQ4_K)
+
+			// 100% GPU-resident batched GEMM prefill in chunks of 64 tokens.
+			// Because our simdgroup GEMM tiles 32 tokens per threadgroup, a small tail of 1..7 tokens
+			// is faster via single-token GPU GEMV (~60ms/tok) than launching a sparsely filled 32-token tile (~500ms).
+			const maxChunk = 64
+			batchEnd := batchSize
+			if batchSize%32 > 0 && batchSize%32 <= 7 {
+				batchEnd = batchSize - (batchSize % 32)
 			}
-			return logits
+			tokIDs := make([]uint32, maxChunk)
+			var chunkX []float32
+			if !useGPUEmbed {
+				chunkX = make([]float32, maxChunk*cfg.Dim)
+			}
+			allOK := true
+			for i := 0; i < batchEnd; i += maxChunk {
+				chunk := batchEnd - i
+				if chunk > maxChunk {
+					chunk = maxChunk
+				}
+				for t := 0; t < chunk; t++ {
+					tokIDs[t] = uint32(tokens[i+t])
+					if !useGPUEmbed {
+						e.Weights.ExtractEmbedding(tokens[i+t], chunkX[t*cfg.Dim:(t+1)*cfg.Dim], cfg.Dim)
+					}
+				}
+				isLast := (i + chunk) == batchSize
+				bp := metal.Qwen35BatchParams{
+					InitialX:           chunkX,
+					TokenEmbdBuf:       e.TokenEmbdBuf,
+					TokenIDs:           tokIDs[:chunk],
+					ComputeLogits:      isLast,
+					OutLogits:          e.Arena.Logits,
+					PreallocatedLayers: e.PreallocatedQwen35Layers,
+					OutputNormBuf:      e.OutNormBuf,
+					OutputWeightBuf:    e.OutWeightBuf,
+					OutputWeightType:   e.OutWeightTyp,
+					NumLayers:          cfg.NumLayers,
+					Dim:                cfg.Dim,
+					HiddenDim:          cfg.HiddenDim,
+					SSMInner:           cfg.SSMInnerSize,
+					SSMChannels:        ssmChannels,
+					SSMStateSize:       cfg.SSMStateSize,
+					SSMGroups:          cfg.SSMGroupCount,
+					SSMRank:            cfg.SSMTimeStepRank,
+					KVDim:              kvDim,
+					VocabSize:          cfg.VocabSize,
+					NumHeads:           cfg.NumHeads,
+					NumKVHeads:         cfg.NumKVHeads,
+					HeadDim:            headDim,
+					RopeDim:            cfg.RopeDim,
+					StartPos:           startPos + i,
+					MaxSeq:             kv.MaxSeq,
+					NormEps:            cfg.Eps,
+					RopeTheta:          cfg.RopeTheta,
+					AttnScale:          attnScale,
+				}
+				if err := metal.ForwardQwen35Batch(&bp); err != nil {
+					allOK = false
+					break
+				}
+			}
+			if allOK && batchEnd < batchSize {
+				for i := batchEnd; i < batchSize; i++ {
+					tok := tokens[i]
+					pos := startPos + i
+					if !useGPUEmbed {
+						e.Weights.ExtractEmbedding(tok, e.Arena.X, cfg.Dim)
+					}
+					activeContext := pos + 1
+					if activeContext > kv.MaxSeq {
+						activeContext = kv.MaxSeq
+					}
+					var outLogits []float32
+					if i == batchSize-1 {
+						outLogits = e.Arena.Logits
+					}
+					tp := metal.Qwen35TransformerParams{
+						InitialX:           e.Arena.X,
+						TokenEmbdBuf:       e.TokenEmbdBuf,
+						TokenID:            tok,
+						OutLogits:          outLogits,
+						PreallocatedLayers: e.PreallocatedQwen35Layers,
+						OutputNormBuf:      e.OutNormBuf,
+						OutputWeightBuf:    e.OutWeightBuf,
+						OutputWeightType:   e.OutWeightTyp,
+						NumLayers:          cfg.NumLayers,
+						Dim:                cfg.Dim,
+						HiddenDim:          cfg.HiddenDim,
+						SSMInner:           cfg.SSMInnerSize,
+						SSMChannels:        ssmChannels,
+						SSMStateSize:       cfg.SSMStateSize,
+						SSMGroups:          cfg.SSMGroupCount,
+						SSMRank:            cfg.SSMTimeStepRank,
+						KVDim:              kvDim,
+						VocabSize:          cfg.VocabSize,
+						NumHeads:           cfg.NumHeads,
+						NumKVHeads:         cfg.NumKVHeads,
+						HeadDim:            headDim,
+						RopeDim:            cfg.RopeDim,
+						Pos:                pos,
+						Slot:               pos % kv.MaxSeq,
+						MaxSeq:             kv.MaxSeq,
+						ActiveContext:      activeContext,
+						NormEps:            cfg.Eps,
+						RopeTheta:          cfg.RopeTheta,
+						AttnScale:          attnScale,
+					}
+					if err := metal.ForwardQwen35(&tp); err != nil {
+						allOK = false
+						break
+					}
+				}
+			}
+			if allOK {
+				return e.Arena.Logits
+			}
+
+			// Fallback single-token GPU prefill
+			for i := 0; i < batchSize-1; i++ {
+				tok := tokens[i]
+				pos := startPos + i
+				if !useGPUEmbed {
+					e.Weights.ExtractEmbedding(tok, e.Arena.X, cfg.Dim)
+				}
+				activeContext := pos + 1
+				if activeContext > kv.MaxSeq {
+					activeContext = kv.MaxSeq
+				}
+				tp := metal.Qwen35TransformerParams{
+					InitialX:           e.Arena.X,
+					TokenEmbdBuf:       e.TokenEmbdBuf,
+					TokenID:            tok,
+					OutLogits:          nil,
+					PreallocatedLayers: e.PreallocatedQwen35Layers,
+					OutputNormBuf:      e.OutNormBuf,
+					OutputWeightBuf:    e.OutWeightBuf,
+					OutputWeightType:   e.OutWeightTyp,
+					NumLayers:          cfg.NumLayers,
+					Dim:                cfg.Dim,
+					HiddenDim:          cfg.HiddenDim,
+					SSMInner:           cfg.SSMInnerSize,
+					SSMChannels:        ssmChannels,
+					SSMStateSize:       cfg.SSMStateSize,
+					SSMGroups:          cfg.SSMGroupCount,
+					SSMRank:            cfg.SSMTimeStepRank,
+					KVDim:              kvDim,
+					VocabSize:          cfg.VocabSize,
+					NumHeads:           cfg.NumHeads,
+					NumKVHeads:         cfg.NumKVHeads,
+					HeadDim:            headDim,
+					RopeDim:            cfg.RopeDim,
+					Pos:                pos,
+					Slot:               pos % kv.MaxSeq,
+					MaxSeq:             kv.MaxSeq,
+					ActiveContext:      activeContext,
+					NormEps:            cfg.Eps,
+					RopeTheta:          cfg.RopeTheta,
+					AttnScale:          attnScale,
+				}
+				if err := metal.ForwardQwen35(&tp); err != nil {
+					e.Forward(tok, pos, kv)
+				}
+			}
+			return e.Forward(tokens[batchSize-1], startPos+batchSize-1, kv)
 		}
 		return e.forwardBatchQwen35(tokens, startPos, kv, cfg)
 	}

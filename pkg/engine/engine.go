@@ -6,6 +6,7 @@ import (
 	"go-inference/pkg/math"
 	"go-inference/pkg/metal"
 	"go-inference/pkg/reasoning"
+	"go-inference/pkg/safetensors"
 	"go-inference/pkg/sampler"
 	"go-inference/pkg/tokenizer"
 	"math/rand"
@@ -39,6 +40,7 @@ type Engine struct {
 	KVType                   KVCacheType
 	PrefixCache              *PrefixCache
 	gpuKVTokens              []int // Exact token sequence currently resident in Metal global KV buffers
+	Qwen4                    *qwen4Runtime
 	mu                       sync.Mutex
 }
 
@@ -48,8 +50,12 @@ type ChatMessage struct {
 	Content string `json:"content"`
 }
 
-// LoadModel opens and initializes a GGUF model file into the inference engine.
+// LoadModel opens and initializes a GGUF or sharded safetensors model into the inference engine.
 func LoadModel(filePath string, numThreads int) (*Engine, error) {
+	if safetensors.IsSafetensorsSource(filePath) {
+		return loadQwen4Model(filePath, numThreads)
+	}
+
 	reader, err := gguf.OpenFile(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("open GGUF file: %w", err)
@@ -407,6 +413,11 @@ func (e *Engine) SetKVType(kvType string) {
 
 // Close frees model resources and memory mappings.
 func (e *Engine) Close() error {
+	if e.Qwen4 != nil {
+		err := e.Qwen4.Close()
+		e.Qwen4 = nil
+		return err
+	}
 	if e.PreallocatedLayers != nil {
 		e.PreallocatedLayers.Free()
 		e.PreallocatedLayers = nil
@@ -439,6 +450,10 @@ func (e *Engine) NewKVCache() *KVCache {
 
 // NewQuantizedKVCache allocates a KV cache with the specified precision type (f32, q8_0, q4_0).
 func (e *Engine) NewQuantizedKVCache(kvType KVCacheType) *KVCache {
+	if e.Qwen4 != nil {
+		e.Qwen4.ResetState()
+		return &KVCache{MaxSeq: e.Config.SeqLen}
+	}
 	kv := NewQuantizedKVCache(e.Config.NumLayers, e.Config.SeqLen, e.Config.KVDim(), kvType)
 	if e.Config.Architecture == "qwen35" {
 		ssmChannels := e.Config.SSMInnerSize + 2*e.Config.SSMGroupCount*e.Config.SSMStateSize
@@ -505,19 +520,23 @@ func (e *Engine) GenerateWithTools(prompt string, maxTokens int, params sampler.
 	startPrefill := time.Now()
 	isMetal := metal.IsAvailable()
 
-	if isMetal {
+	isHybridRecurrent := e.Config.Architecture == "qwen35" || e.Config.Architecture == "qwen4_moe"
+	if e.Qwen4 != nil {
+		e.Qwen4.ResetState()
+		kv = &KVCache{MaxSeq: e.Config.SeqLen}
+	} else if isMetal {
 		gpuMatch := commonPrefixLen(e.gpuKVTokens, tokens)
 		if gpuMatch >= len(tokens) && len(tokens) > 0 {
 			gpuMatch = len(tokens) - 1
 		}
-		if gpuMatch > 0 && e.Config.Architecture != "qwen35" {
+		if gpuMatch > 0 && !isHybridRecurrent {
 			pos = gpuMatch
 		} else {
 			metal.ResetKVCache()
 			e.gpuKVTokens = nil
 		}
 		kv = e.NewKVCache()
-	} else if e.PrefixCache != nil && e.Config.Architecture != "qwen35" {
+	} else if e.PrefixCache != nil && !isHybridRecurrent {
 		matchedLen, cachedKV := e.PrefixCache.FindLongestPrefix(tokens)
 		if matchedLen > 0 && cachedKV != nil {
 			kv = cachedKV
@@ -557,7 +576,7 @@ func (e *Engine) GenerateWithTools(prompt string, maxTokens int, params sampler.
 	}
 
 	// Cache the full prompt KV-cache state for future CPU queries
-	if !isMetal && e.PrefixCache != nil && e.Config.Architecture != "qwen35" {
+	if !isMetal && e.PrefixCache != nil && !isHybridRecurrent {
 		e.PrefixCache.Store(tokens, kv)
 	}
 
